@@ -16,7 +16,8 @@ const HOVER_MAP: Record<string, string> = {
 
 const KEYWORD_DOCS: Record<string, string> = {
     fn: "Declares a function or method.",
-    let: "Declares a variable. Add `mut` to make it mutable.",
+    let: "Declares a variable. Add `mut` to make it mutable. Without an initializer it must be assigned before it is used.",
+    undef: "Leaves a value uninitialized: `let mut x: T = undef;`, `x = undef;` or a field default `field: T = undef`. Only allowed for plain types: no destructor, copy constructor, copy assignment or virtual methods.",
     mut: "Makes a variable, reference or pointer mutable.",
     const: "Declares a compile-time constant.",
     static: "Declares a global variable.",
@@ -59,11 +60,21 @@ const KEYWORDS = [
     "in", "include", "this"
 ];
 const TYPES = ["void", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"];
-const CONSTANTS = ["true", "false", "null"];
+const CONSTANTS = ["true", "false", "null", "undef"];
 const IDENTIFIER = "[A-Za-z_][A-Za-z0-9_]*";
 const LABEL_PATTERN = /^'[A-Za-z_][A-Za-z0-9_]*$/;
 const DIAGNOSTIC_PATTERN = /^(.*):(\d+):(\d+): (Error|Fatal Error|Warning|Info): (.+)$/;
 const ANSI_ESCAPE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+
+function inferredField(text: string): RegExpExecArray | null {
+    const field = new RegExp(`^\\s*(?:pub\\s+)?(${IDENTIFIER})\\s*=\\s*([\\s\\S]+?)\\s*$`).exec(text);
+    if (!field) return null;
+    const value = field[2];
+    const constructor = /^([A-Z][A-Za-z0-9_]*(?:<[\s\S]*>)?)\s*\(/.exec(value);
+    const suffix = /^-?[0-9][0-9_]*(?:\.[0-9_]+)?([iu](?:8|16|32|64|128|size)|f32|f64)$/.exec(value);
+    field[2] = constructor ? constructor[1] : /^(?:true|false)$/.test(value) ? "bool" : suffix ? suffix[1] : /^-?[0-9]+\.[0-9]+$/.test(value) ? "f64" : /^-?[0-9]+$/.test(value) ? "i32" : value;
+    return field;
+}
 
 function executableFile(name: string): boolean {
     try {
@@ -543,7 +554,8 @@ function indexStructure(uri: vscode.Uri, source: string): FileStructure {
                         text: `${block.name}::${variant[1]}${variant[2] ? collapse(variant[2]) : ""}${variant[3] ? ` = ${collapse(variant[3])}` : ""}`
                     });
                 } else {
-                    const field = new RegExp(`^\\s*(?:pub\\s+)?(?:static\\s+)?(?:mut\\s+)?(${IDENTIFIER})\\s*:\\s*([\\s\\S]+?)\\s*(?:=[^=][\\s\\S]*)?$`).exec(text);
+                    const field = new RegExp(`^\\s*(?:pub\\s+)?(?:static\\s+)?(?:mut\\s+)?(${IDENTIFIER})\\s*:\\s*([\\s\\S]+?)\\s*(?:=[^=][\\s\\S]*)?$`).exec(text)
+                        || inferredField(text);
                     if (!field) continue;
                     const nameStart = part.start + text.indexOf(field[1], text.search(/\S/));
                     block.members.push({
@@ -1290,6 +1302,46 @@ export function activate(context: vscode.ExtensionContext): void {
             return items;
         }
     }, ".", ":", ">", ..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".split("")));
+
+    const tokenLegend = new vscode.SemanticTokensLegend(["class", "struct", "enum", "type", "typeParameter"], []);
+
+    context.subscriptions.push(vscode.languages.registerDocumentSemanticTokensProvider(selector, {
+        async provideDocumentSemanticTokens(document) {
+            await getDefinitionIndex();
+            const source = document.getText();
+            const code = maskNonCode(source);
+            const current = indexStructure(document.uri, source);
+            const structures = [current, ...[...(structureIndex?.values() || [])].filter(structure => structure.uri.toString() !== document.uri.toString())];
+            const kinds = new Map<string, string>();
+
+            for (const structure of structures) {
+                for (const value of structure.values) {
+                    if (value.kind === "type") kinds.set(value.name, "type");
+                }
+
+                for (const block of structure.types) {
+                    if (block.kind !== "extend") kinds.set(block.name, block.kind);
+                }
+            }
+
+            const builder = new vscode.SemanticTokensBuilder(tokenLegend);
+            const identifier = /[A-Za-z_][A-Za-z0-9_]*/g;
+            let match: RegExpExecArray | null;
+
+            while ((match = identifier.exec(code)) !== null) {
+                const name = match[0];
+                const before = code.slice(Math.max(0, match.index - 1), match.index);
+                if (before === "." || /[0-9]/.test(before)) continue;
+                const block = current.types.find(type => match!.index > type.start && match!.index < type.end && type.generics.includes(name));
+                const kind = block ? "typeParameter" : kinds.get(name);
+                if (!kind) continue;
+                const position = document.positionAt(match.index);
+                builder.push(position.line, position.character, name.length, tokenLegend.tokenTypes.indexOf(kind), 0);
+            }
+
+            return builder.build();
+        }
+    }, tokenLegend));
 
     context.subscriptions.push(vscode.languages.registerDocumentLinkProvider(selector, {
         provideDocumentLinks(document) {

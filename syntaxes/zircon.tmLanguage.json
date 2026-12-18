@@ -94,7 +94,7 @@
         },
         "constants": {
             "patterns": [
-                { "name": "constant.language.zircon", "match": "\\b(true|false|null)\\b" }
+                { "name": "constant.language.zircon", "match": "\\b(true|false|null|undef)\\b" }
             ]
         },
         "types": {

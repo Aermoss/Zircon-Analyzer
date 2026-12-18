@@ -16,7 +16,7 @@
     },
     "Class": {
         "prefix": "class",
-        "body": ["class ${1:Name} {", "\tpub ${2:value}: ${3:i32};", "", "\t${1:Name}(&mut this) {}", "", "\t$0", "}"],
+        "body": ["class ${1:Name} {", "\tpub ${2:value}: ${3:i32};", "", "\t${1:Name}(&mut this, ${2:value}: ${3:i32}) {", "\t\tthis.${2:value} = ${2:value};", "\t}", "", "\t$0", "}"],
         "description": "Class with a field and a constructor"
     },
     "Struct": {
