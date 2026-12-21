@@ -34,6 +34,11 @@
         "body": ["extend ${1:Type} {", "\tpub fn ${2:Name}(this) -> ${3:String} {", "\t\t$0", "\t}", "}"],
         "description": "Add methods to an existing type"
     },
+    "Protocol": {
+        "prefix": "protocol",
+        "body": ["protocol ${1:Name} {", "\tfn ${2:Method}(&this) -> ${3:bool};$0", "}"],
+        "description": "Protocol declaration"
+    },
     "Match": {
         "prefix": "match",
         "body": ["match ${1:value} {", "\t${2:pattern} => ${3:result},", "\t_ => $0", "}"],

@@ -17,14 +17,17 @@ const HOVER_MAP: Record<string, string> = {
 const KEYWORD_DOCS: Record<string, string> = {
     fn: "Declares a function or method.",
     let: "Declares a variable. Add `mut` to make it mutable. Without an initializer it must be assigned before it is used.",
-    undef: "Leaves a value uninitialized: `let mut x: T = undef;`, `x = undef;` or a field default `field: T = undef`. Only allowed for plain types: no destructor, copy constructor, copy assignment or virtual methods.",
+    undefined: "Leaves a value uninitialized: `let mut x: T = undefined;`, `let (mut x, mut y): (T, U) = (undefined, undefined);`, `x = undefined;` or a field default `field: T = undefined`. Only allowed for plain types: no destructor, copy constructor, copy assignment or virtual methods.",
     mut: "Makes a variable, reference or pointer mutable.",
     const: "Declares a compile-time constant.",
     static: "Declares a global variable.",
     class: "Declares a class with fields, constructors and methods.",
     struct: "Declares a structure.",
     enum: "Declares an enumeration. Variants can carry values.",
-    extend: "Adds methods to an existing type.",
+    extend: "Adds methods and protocol conformances to a built-in type: `extend i32: Hashable { ... }`, `extend<T> *T: Hashable { ... }`, `extend<T: Equatable> &[T]: Equatable { ... }`, `extend<A: Hashable, B: Hashable> (A, B): Hashable { ... }`.",
+    protocol: "Declares a protocol, a set of methods a type promises to implement: `protocol Hashable: Equatable { fn Hash(&this) -> HostUnsigned; }`.",
+    where: "Adds conditions on type parameters. On a method it constrains the enclosing type's parameter for that method: `pub fn Contains(&this, value: &T) -> bool where T: Equatable { ... }`. On a type it makes its protocol conformances conditional: `struct Pair<A, B>: Equatable where A: Equatable, B: Equatable { ... }`.",
+    This: "The type being declared or extended. Inside a protocol it stands for the conforming type.",
     type: "Declares a type alias.",
     extern: "Declares functions implemented elsewhere, for example `extern \"C\" { ... }`.",
     pub: "Makes a field or method visible outside its type.",
@@ -46,7 +49,7 @@ const KEYWORD_DOCS: Record<string, string> = {
     this: "The current object inside a method.",
     operator: "Declares an operator overload, such as `operator+` or `operator[]`.",
     asm: "Inline assembly.",
-    unsafe: "Marks code that bypasses safety checks.",
+    unsafe: "`unsafe { ... }` allows operations the compiler cannot check: calling an `unsafe fn`, using a `static mut`, inline `asm`, and casts from an integer to a pointer or enum, between unrelated pointer types, from a pointer to a function or between function types. `unsafe fn` marks a function or method whose callers must use an `unsafe` block; its own body is not an unsafe context.",
     volatile: "Marks memory accesses that must not be optimized away.",
     async: "Declares an asynchronous function.",
     await: "Waits for an asynchronous result.",
@@ -55,12 +58,12 @@ const KEYWORD_DOCS: Record<string, string> = {
 
 const KEYWORDS = [
     "if", "else", "for", "while", "loop", "match", "return", "break", "continue",
-    "let", "mut", "const", "volatile", "virtual", "override", "fn", "class", "struct", "enum", "extend", "type",
+    "let", "mut", "const", "volatile", "virtual", "override", "fn", "class", "struct", "enum", "extend", "protocol", "where", "type",
     "extern", "asm", "unsafe", "async", "await", "static", "pub", "as", "operator", "new", "delete",
     "in", "include", "this"
 ];
-const TYPES = ["void", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"];
-const CONSTANTS = ["true", "false", "null", "undef"];
+const TYPES = ["void", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "This"];
+const CONSTANTS = ["true", "false", "null", "undefined"];
 const IDENTIFIER = "[A-Za-z_][A-Za-z0-9_]*";
 const LABEL_PATTERN = /^'[A-Za-z_][A-Za-z0-9_]*$/;
 const DIAGNOSTIC_PATTERN = /^(.*):(\d+):(\d+): (Error|Fatal Error|Warning|Info): (.+)$/;
@@ -72,7 +75,8 @@ function inferredField(text: string): RegExpExecArray | null {
     const value = field[2];
     const constructor = /^([A-Z][A-Za-z0-9_]*(?:<[\s\S]*>)?)\s*\(/.exec(value);
     const suffix = /^-?[0-9][0-9_]*(?:\.[0-9_]+)?([iu](?:8|16|32|64|128|size)|f32|f64)$/.exec(value);
-    field[2] = constructor ? constructor[1] : /^(?:true|false)$/.test(value) ? "bool" : suffix ? suffix[1] : /^-?[0-9]+\.[0-9]+$/.test(value) ? "f64" : /^-?[0-9]+$/.test(value) ? "i32" : value;
+    const enumeration = /^((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Za-z0-9_]*)::[A-Za-z_][A-Za-z0-9_]*$/.exec(value);
+    field[2] = constructor ? constructor[1] : /^(?:true|false)$/.test(value) ? "bool" : suffix ? suffix[1] : /^-?[0-9]+\.[0-9]+$/.test(value) ? "f64" : /^-?[0-9]+$/.test(value) ? "i32" : enumeration ? enumeration[1] : value;
     return field;
 }
 
@@ -252,7 +256,7 @@ function lastStartingBefore<T extends { start: number }>(items: T[], offset: num
     return result;
 }
 
-type DeclarationKind = "fn" | "class" | "struct" | "enum" | "extend" | "type" | "const" | "static";
+type DeclarationKind = "fn" | "class" | "struct" | "enum" | "extend" | "protocol" | "type" | "const" | "static";
 
 interface FunctionInfo {
     name: string;
@@ -372,7 +376,7 @@ function makeCompletion(label: string, kind: vscode.CompletionItemKind, detail: 
 
 interface TypeBlock {
     name: string;
-    kind: "class" | "struct" | "enum" | "extend";
+    kind: "class" | "struct" | "enum" | "extend" | "protocol";
     uri: vscode.Uri;
     start: number;
     nameStart: number;
@@ -402,6 +406,47 @@ interface Parameter {
     name: string;
     type: string;
     nameStart: number;
+}
+
+function patternTypeColon(text: string): number {
+    let depth = 0;
+
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (c === "(" || c === "[" || c === "{" || c === "<") depth++;
+        else if (c === ")" || c === "]" || c === "}" || c === ">") depth--;
+        else if (c === ":" && depth === 0) {
+            if (text[i + 1] === ":") { i++; continue; }
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+function patternBindings(source: string, base: number): Array<{ name: string; nameStart: number }> {
+    const bindings: Array<{ name: string; nameStart: number }> = [];
+    let pattern = source;
+
+    for (let previous = ""; previous !== pattern;) {
+        previous = pattern;
+        pattern = pattern.replace(/<[^<>]*>/g, generic => " ".repeat(generic.length));
+    }
+
+    const identifier = new RegExp(IDENTIFIER, "g");
+    let match: RegExpExecArray | null;
+
+    while ((match = identifier.exec(pattern)) !== null) {
+        const name = match[0];
+        if (name === "_" || name === "mut") continue;
+        const before = pattern.slice(0, match.index).trimEnd();
+        const after = pattern.slice(match.index + name.length).trimStart();
+        if (before.endsWith("::") || /^(?:::|\{|\(|<)/.test(after)) continue;
+        if (/^:(?!:)/.test(after)) continue;
+        bindings.push({ name, nameStart: base + match.index });
+    }
+
+    return bindings;
 }
 
 interface FunctionScope {
@@ -522,7 +567,7 @@ function indexStructure(uri: vscode.Uri, source: string): FileStructure {
     const values: GlobalValue[] = [];
     const docAt = (offset: number): string | undefined => documentationAbove(sourceLines, positionAt(source, offset).line);
 
-    const typePattern = new RegExp(`\\b(class|struct|enum|extend)\\s+(${IDENTIFIER})\\s*(<[^{};]*?>)?\\s*(?::\\s*([^{};]+?))?\\s*\\{`, "g");
+    const typePattern = new RegExp(`\\b(class|struct|enum|extend|protocol)\\s+(${IDENTIFIER})\\s*(<[^{};]*?>)?\\s*(?::\\s*([^{};]+?))?\\s*\\{`, "g");
     let match: RegExpExecArray | null;
 
     while ((match = typePattern.exec(code)) !== null) {
@@ -535,11 +580,11 @@ function indexStructure(uri: vscode.Uri, source: string): FileStructure {
             .filter((parameter): parameter is string => Boolean(parameter));
         const block: TypeBlock = {
             name: match[2], kind, uri, start: match.index, nameStart: match.index + match[0].indexOf(match[2], match[1].length),
-            end: close + 1, generics, base: kind === "class" ? match[4]?.trim() : undefined,
+            end: close + 1, generics, base: kind === "class" && match[4] ? splitTopLevel(match[4].replace(/\bwhere\b[\s\S]*$/, ""))[0]?.trim() : undefined,
             header: collapse(code.slice(match.index, open)), documentation: docAt(match.index), members: []
         };
 
-        if (kind !== "extend") {
+        if (kind !== "extend" && kind !== "protocol") {
             const headEnd = firstTopLevelSemicolon(code, open + 1, close);
 
             for (const part of splitRanges(code, open + 1, headEnd, true)) {
@@ -592,10 +637,17 @@ function indexStructure(uri: vscode.Uri, source: string): FileStructure {
             }
             labels.push(collapse(source.slice(part.start, part.end)));
             const parameter = new RegExp(`^\\s*(?:mut\\s+)?(${IDENTIFIER})\\s*:\\s*([\\s\\S]+?)\\s*$`).exec(text);
-            if (parameter) parameters.push({ name: parameter[1], type: collapse(parameter[2]), nameStart: part.start + text.indexOf(parameter[1]) });
+            if (parameter && parameter[1] !== "_") {
+                parameters.push({ name: parameter[1], type: collapse(parameter[2]), nameStart: part.start + text.indexOf(parameter[1]) });
+            } else if (!parameter) {
+                const colon = patternTypeColon(text);
+                if (colon >= 0) {
+                    for (const binding of patternBindings(text.slice(0, colon), part.start)) parameters.push({ ...binding, type: "" });
+                }
+            }
         }
 
-        const suffix = code.slice(close + 1).match(/^\s*(?:async\s*)?(?:->\s*([^;{\r\n]+))?/);
+        const suffix = code.slice(close + 1).match(/^\s*(?:async\s*)?(?:->\s*((?:(?!\bwhere\b)[^;{\r\n])+))?\s*(?:\bwhere\b[^;{]*)?/);
         const suffixEnd = close + 1 + (suffix ? suffix[0].length : 0);
         const returnType = suffix?.[1]?.trim();
         const bodyStart = code[suffixEnd] === "{" ? suffixEnd : -1;
