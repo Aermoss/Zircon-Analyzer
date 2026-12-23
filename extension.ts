@@ -25,12 +25,12 @@ const KEYWORD_DOCS: Record<string, string> = {
     struct: "Declares a structure.",
     enum: "Declares an enumeration. Variants can carry values.",
     extend: "Adds methods and protocol conformances to a built-in type: `extend i32: Hashable { ... }`, `extend<T> *T: Hashable { ... }`, `extend<T: Equatable> &[T]: Equatable { ... }`, `extend<A: Hashable, B: Hashable> (A, B): Hashable { ... }`.",
-    protocol: "Declares a protocol, a set of methods a type promises to implement: `protocol Hashable: Equatable { fn Hash(&this) -> HostUnsigned; }`.",
+    protocol: "Declares a protocol, a set of methods a type promises to implement: `protocol Hashable: Equatable { fn Hash(&this) -> HostUnsigned; }`. A method with a body is a default: conforming types get it unless they define their own, as `!=` comes from `Equatable`.",
     where: "Adds conditions on type parameters. On a method it constrains the enclosing type's parameter for that method: `pub fn Contains(&this, value: &T) -> bool where T: Equatable { ... }`. On a type it makes its protocol conformances conditional: `struct Pair<A, B>: Equatable where A: Equatable, B: Equatable { ... }`.",
     This: "The type being declared or extended. Inside a protocol it stands for the conforming type.",
     type: "Declares a type alias.",
     extern: "Declares functions implemented elsewhere, for example `extern \"C\" { ... }`.",
-    pub: "Makes a field or method visible outside its type.",
+    pub: "Makes a declaration visible to other files, and a field or method visible outside its type.",
     virtual: "Declares a method that derived classes can override.",
     override: "Overrides a virtual method of the base class.",
     if: "Conditional. It can also be used as an expression.",
@@ -47,19 +47,20 @@ const KEYWORD_DOCS: Record<string, string> = {
     new: "Allocates an object on the heap.",
     delete: "Frees an object allocated with `new`.",
     this: "The current object inside a method.",
-    operator: "Declares an operator overload, such as `operator+` or `operator[]`.",
+    operator: "Declares an operator overload, such as `operator+`, `operator[]` or `operator[]=` (called by `x[i] = value`).",
     asm: "Inline assembly.",
-    unsafe: "`unsafe { ... }` allows operations the compiler cannot check: calling an `unsafe fn`, using a `static mut`, inline `asm`, and casts from an integer to a pointer or enum, between unrelated pointer types, from a pointer to a function or between function types. `unsafe fn` marks a function or method whose callers must use an `unsafe` block; its own body is not an unsafe context.",
+    unsafe: "`unsafe { ... }` allows operations the compiler cannot check: calling an `unsafe fn`, dereferencing, indexing or deleting a raw pointer, using a `static mut`, inline `asm`, and casts from an integer to a pointer or enum, between unrelated pointer types, from a pointer to a function or between function types. `unsafe fn` marks a function or method whose callers must use an `unsafe` block; its own body is not an unsafe context.",
     volatile: "Marks memory accesses that must not be optimized away.",
     async: "Declares an asynchronous function.",
     await: "Waits for an asynchronous result.",
-    include: "Includes modules: `#[include \"std/io\" : *]`."
+    use: "Brings names from another file: `use std::io::WriteLine;`, `use std::map::{Map, MapIterator as Entries};`, `use src::AST::*;`. `use std::math;` brings the module itself, for `math::Max`. `pub use` passes the names on, and the members of an enum can be brought too: `use Color::*;`.",
+    include: "Pastes the text of a file here: `#[include \"generated/Table.zir\" : *]`. Use `use` for modules."
 };
 
 const KEYWORDS = [
     "if", "else", "for", "while", "loop", "match", "return", "break", "continue",
     "let", "mut", "const", "volatile", "virtual", "override", "fn", "class", "struct", "enum", "extend", "protocol", "where", "type",
-    "extern", "asm", "unsafe", "async", "await", "static", "pub", "as", "operator", "new", "delete",
+    "use", "extern", "asm", "unsafe", "async", "await", "static", "pub", "as", "operator", "new", "delete",
     "in", "include", "this"
 ];
 const TYPES = ["void", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "This"];
@@ -201,6 +202,147 @@ function findIncludePaths(source: string): Array<{ name: string; start: number; 
     }
 
     return results;
+}
+
+interface UseName {
+    name: string;
+    start: number;
+    end: number;
+}
+
+interface UsePath {
+    segments: UseName[];
+    glob: boolean;
+}
+
+function findUsePaths(source: string): UsePath[] {
+    const code = maskNonCode(source);
+    const results: UsePath[] = [];
+    const pattern = /\buse\s+(?=[A-Za-z_])/g;
+    let match: RegExpExecArray | null;
+
+    while ((match = pattern.exec(code)) !== null) {
+        const semicolon = code.indexOf(";", pattern.lastIndex);
+        const end = semicolon < 0 ? code.length : semicolon;
+        const tokens = /[A-Za-z_][A-Za-z0-9_]*|::|[{},*]/g;
+        tokens.lastIndex = pattern.lastIndex;
+        const prefixes: UseName[][] = [];
+        let current: UseName[] = [];
+        let base: UseName[] = [];
+        let glob = false;
+        let alias = false;
+        let token: RegExpExecArray | null;
+
+        const finish = (): void => {
+            if (current.length > base.length || glob) results.push({ segments: current, glob });
+            [current, glob, alias] = [[...base], false, false];
+        };
+
+        while ((token = tokens.exec(code)) !== null && token.index < end) {
+            const text = token[0];
+
+            if (text === "{") {
+                prefixes.push(base);
+                base = current;
+                current = [...base];
+            } else if (text === "}") {
+                finish();
+                base = prefixes.pop() || [];
+                current = [...base];
+            } else if (text === ",") {
+                finish();
+            } else if (text === "*") {
+                glob = true;
+            } else if (text === "as") {
+                alias = true;
+            } else if (text !== "::" && !alias) {
+                current.push({ name: text, start: token.index, end: token.index + text.length });
+            }
+        }
+
+        finish();
+        pattern.lastIndex = end;
+    }
+
+    return results;
+}
+
+function resolveModule(segments: string[], directories: string[]): string | undefined {
+    if (!segments.length) return undefined;
+
+    for (const directory of directories) {
+        for (const parts of [segments, segments.map(segment => segment.replace(/_/g, "-"))]) {
+            const base = path.resolve(directory, ...parts);
+            if (fs.existsSync(`${base}.zir`)) return `${base}.zir`;
+            const entry = path.join(base, "Entry.zir");
+            if (fs.existsSync(entry)) return entry;
+        }
+    }
+
+    return undefined;
+}
+
+function findModules(source: string, directories: string[]): Array<{ file: string; start: number; end: number }> {
+    const results: Array<{ file: string; start: number; end: number }> = [];
+
+    for (const use of findUsePaths(source)) {
+        for (let count = use.segments.length; count > 0; count--) {
+            const file = resolveModule(use.segments.slice(0, count).map(segment => segment.name), directories);
+            if (!file) continue;
+            const range = { file, start: use.segments[0].start, end: use.segments[count - 1].end };
+            if (!results.some(other => other.file === file && other.start === range.start)) results.push(range);
+            break;
+        }
+    }
+
+    return results;
+}
+
+function moduleCompletions(segments: string[], directories: string[]): vscode.CompletionItem[] {
+    const items = new Map<string, vscode.CompletionItem>();
+
+    const add = (name: string, kind: vscode.CompletionItemKind, detail: string): void => {
+        if (!items.has(name)) items.set(name, Object.assign(new vscode.CompletionItem(name, kind), { detail }));
+    };
+
+    for (const directory of directories) {
+        for (const parts of [segments, segments.map(segment => segment.replace(/_/g, "-"))]) {
+            let entries: fs.Dirent[];
+
+            try {
+                entries = fs.readdirSync(path.resolve(directory, ...parts), { withFileTypes: true });
+            } catch {
+                continue;
+            }
+
+            for (const entry of entries) {
+                const name = entry.name.replace(/\.zir$/, "").replace(/-/g, "_");
+                const usable = entry.isDirectory() ? segments.length > 0 || !entry.name.startsWith(".") : entry.name.endsWith(".zir");
+                if (usable && name !== "Entry" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) add(name, vscode.CompletionItemKind.Module, [...segments, name].join("::"));
+            }
+        }
+    }
+
+    const file = resolveModule(segments, directories);
+
+    if (file) {
+        const code = maskNonCode(fs.readFileSync(file, "utf8"));
+        const pattern = /^(?: {4})?pub\s+(?:unsafe\s+)?(fn|class|struct|enum|protocol|type|const|static(?:\s+mut)?)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+        let match: RegExpExecArray | null;
+
+        while ((match = pattern.exec(code)) !== null) {
+            if (match[0].startsWith(" ") && !/(?:^|\n)(?:pub\s+)?extern\s[^\n]*\{[^\n]*(?:\n(?!\}).*)*$/.test(code.slice(0, match.index).trimEnd())) continue;
+            const kind = match[1] === "fn" ? vscode.CompletionItemKind.Function
+                : match[1] === "class" ? vscode.CompletionItemKind.Class
+                    : match[1] === "struct" ? vscode.CompletionItemKind.Struct
+                        : match[1] === "enum" ? vscode.CompletionItemKind.Enum
+                            : match[1] === "protocol" ? vscode.CompletionItemKind.Interface
+                                : match[1] === "type" ? vscode.CompletionItemKind.TypeParameter : vscode.CompletionItemKind.Constant;
+            add(match[2], kind, `${match[1]} ${segments.join("::")}::${match[2]}`);
+        }
+    }
+
+    return [...items.values()];
 }
 
 function maskNonCode(source: string): string {
@@ -741,10 +883,12 @@ function receiverChain(code: string, end: number): { segments: Segment[]; start:
     while (true) {
         let call = false;
         let index = false;
+        let group: [number, number] | undefined;
 
         while (i >= 0 && (code[i] === ")" || code[i] === "]")) {
             const open = findMatchingBackward(code, i);
             if (open < 0) return undefined;
+            group = [open, i];
             if (code[i] === ")") call = true; else index = true;
             i = skipSpaceBack(code, open - 1);
         }
@@ -752,6 +896,14 @@ function receiverChain(code: string, end: number): { segments: Segment[]; start:
         const nameEnd = i + 1;
         while (i >= 0 && /[A-Za-z0-9_]/.test(code[i])) i--;
         const name = code.slice(i + 1, nameEnd);
+
+        if (!name && group && /^\(\s*\*/.test(code.slice(group[0], group[1]))) {
+            const nested = receiverChain(code, group[1]);
+            if (!nested) return undefined;
+            if (index) nested.segments[nested.segments.length - 1].index = true;
+            return { segments: [...nested.segments, ...segments], start: group[0] };
+        }
+
         if (!/^[A-Za-z_]/.test(name)) return undefined;
         const segment: Segment = { name, call, index };
         segments.unshift(segment);
@@ -760,11 +912,6 @@ function receiverChain(code: string, end: number): { segments: Segment[]; start:
 
         if (code[i] === "." && code[i - 1] !== ".") {
             i = skipSpaceBack(code, i - 1);
-            continue;
-        }
-
-        if (code[i] === ">" && code[i - 1] === "-") {
-            i = skipSpaceBack(code, i - 2);
             continue;
         }
 
@@ -973,6 +1120,8 @@ export function activate(context: vscode.ExtensionContext): void {
             if (block.base) result.push(...membersOf(context, block.base, depth + 1));
         }
 
+        if ((parsed.base === "Shared" || parsed.base === "Unique") && parsed.args.length === 1) result.push(...membersOf(context, parsed.args[0], depth + 1));
+
         return result;
     }
 
@@ -1112,10 +1261,9 @@ export function activate(context: vscode.ExtensionContext): void {
             return { kind: "path", type: new RegExp(`^${IDENTIFIER}`).test(text) ? text : undefined };
         }
 
-        const member = /(?:[^.]\.|->)\s*$/.exec(before);
+        const member = /[^.]\.\s*$/.exec(before);
         if (!member) return undefined;
-        const arrow = member[0].indexOf("->");
-        const accessor = member.index + (arrow >= 0 ? arrow : member[0].indexOf(".", 1));
+        const accessor = member.index + 1;
         const chain = receiverChain(context.code, accessor);
         return { kind: "member", type: chain ? resolveChain(context, chain.segments, offset) : undefined };
     }
@@ -1288,10 +1436,17 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
-        async provideCompletionItems(document, position, _token, completionContext) {
+        async provideCompletionItems(document, position) {
+            const before = maskNonCode(document.getText().slice(0, document.offsetAt(position)));
+            const using = /\buse\s+((?:[A-Za-z_][A-Za-z0-9_]*::)*)(?:\{[^{};]*)?[A-Za-z0-9_]*$/.exec(before);
+
+            if (using) {
+                const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+                return moduleCompletions(using[1].split("::").filter(Boolean), includeSearchDirectories(document.uri.fsPath, findCompiler(folder), folder));
+            }
+
             const semantic = await contextAt(document, position);
             const access = accessAt(semantic, semantic.offset);
-            if (completionContext.triggerCharacter === ">" && access?.kind !== "member") return undefined;
 
             if (access?.type) {
                 const seen = new Set<string>();
@@ -1353,7 +1508,7 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             return items;
         }
-    }, ".", ":", ">", ..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".split("")));
+    }, ".", ":", ..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".split("")));
 
     const tokenLegend = new vscode.SemanticTokensLegend(["class", "struct", "enum", "type", "typeParameter"], []);
 
@@ -1409,9 +1564,38 @@ export function activate(context: vscode.ExtensionContext): void {
                 links.push(link);
             }
 
+            for (const module of findModules(source, directories)) {
+                const link = new vscode.DocumentLink(new vscode.Range(document.positionAt(module.start), document.positionAt(module.end)), vscode.Uri.file(module.file));
+                link.tooltip = module.file;
+                links.push(link);
+            }
+
             return links;
         }
     }));
+
+    context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
+        provideCodeActions(document, _range, actions) {
+            const results: vscode.CodeAction[] = [];
+
+            for (const diagnostic of actions.diagnostics) {
+                const suggestion = /add '(use [A-Za-z0-9_:]+;)'/.exec(diagnostic.message);
+                if (!suggestion) continue;
+                const source = document.getText();
+                const existing = /^(?:pub\s+)?use\s/m.exec(maskNonCode(source));
+                const license = /^\s*\/\*[\s\S]*?\*\/\s*/.exec(source);
+                const offset = existing ? existing.index : license ? license[0].length : 0;
+                const action = new vscode.CodeAction(`Add '${suggestion[1]}'`, vscode.CodeActionKind.QuickFix);
+                action.edit = new vscode.WorkspaceEdit();
+                action.edit.insert(document.uri, document.positionAt(offset), `${suggestion[1]}\n${existing ? "" : "\n"}`);
+                action.diagnostics = [diagnostic];
+                action.isPreferred = true;
+                results.push(action);
+            }
+
+            return results;
+        }
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }));
 
     context.subscriptions.push(vscode.languages.registerDocumentSymbolProvider(selector, {
         provideDocumentSymbols(document) {
@@ -1525,9 +1709,13 @@ export function activate(context: vscode.ExtensionContext): void {
         if (elsewhere.size) {
             const includes = findIncludePaths(document.getText());
             const directories = includeSearchDirectories(document.uri.fsPath, compiler, vscode.workspace.getWorkspaceFolder(document.uri));
+            const modules = findModules(document.getText(), directories);
 
             for (const [file, messages] of elsewhere) {
-                const include = includes.find(candidate => resolveInclude(candidate.name, directories)?.toLowerCase() === file.toLowerCase()) || includes[0];
+                const include = includes.find(candidate => resolveInclude(candidate.name, directories)?.toLowerCase() === file.toLowerCase())
+                    || modules.find(candidate => candidate.file.toLowerCase() === file.toLowerCase())
+                    || includes[0]
+                    || modules[0];
                 const range = include
                     ? new vscode.Range(document.positionAt(include.start), document.positionAt(include.end))
                     : new vscode.Range(0, 0, 0, 0);

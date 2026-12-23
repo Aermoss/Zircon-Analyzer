@@ -110,7 +110,7 @@
                 },
                 {
                     "name": "keyword.declaration.zircon",
-                    "match": "\\b(let|mut|static|const|extern|pub|virtual|override|fn|class|struct|enum|extend|protocol|where|type)\\b"
+                    "match": "\\b(let|mut|static|const|extern|use|pub|virtual|override|fn|class|struct|enum|extend|protocol|where|type)\\b"
                 },
                 {
                     "name": "keyword.operator.word.zircon",
