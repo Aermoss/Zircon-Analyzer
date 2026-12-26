@@ -99,6 +99,7 @@
         },
         "types": {
             "patterns": [
+                { "name": "storage.type.zircon", "match": "(?<=&)str\\b" },
                 { "name": "storage.type.zircon", "match": "\\b(void|bool|char|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|This)\\b" }
             ]
         },
@@ -118,7 +119,7 @@
                 },
                 {
                     "name": "keyword.other.zircon",
-                    "match": "\\b(volatile|unsafe|asm)\\b"
+                    "match": "\\b(volatile|unsafe|asm|move)\\b|\\bsafe(?=\\s+fn\\b)"
                 },
                 {
                     "name": "keyword.control.memory.zircon",
@@ -184,8 +185,9 @@
         },
         "strings": {
             "patterns": [
-                { "name": "string.quoted.double.zircon", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] },
-                { "name": "string.quoted.single.zircon", "begin": "'", "end": "'", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] }
+                { "name": "string.quoted.other.raw.zircon", "begin": "\\bb?r(#*)\"", "end": "\"\\1" },
+                { "name": "string.quoted.double.zircon", "begin": "(?:\\bb)?\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] },
+                { "name": "string.quoted.single.zircon", "begin": "(?:\\bb)?'", "end": "'", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] }
             ]
         }
     }

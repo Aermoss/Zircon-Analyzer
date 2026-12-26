@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 const HOVER_MAP: Record<string, string> = {
-    bool: "Boolean value", char: "32-bit Unicode scalar value",
+    bool: "Boolean value", char: "Unicode scalar value, 32 bits. `'c'` is a `char`, `b'c'` is a `u8` and `b\"abc\"` is a `&[u8; 3]`",
     i8: "8-bit signed integer", i16: "16-bit signed integer", i32: "32-bit signed integer",
     i64: "64-bit signed integer", i128: "128-bit signed integer", isize: "Pointer-sized signed integer",
     u8: "8-bit unsigned integer", u16: "16-bit unsigned integer", u32: "32-bit unsigned integer",
@@ -29,7 +29,10 @@ const KEYWORD_DOCS: Record<string, string> = {
     where: "Adds conditions on type parameters. On a method it constrains the enclosing type's parameter for that method: `pub fn Contains(&this, value: &T) -> bool where T: Equatable { ... }`. On a type it makes its protocol conformances conditional: `struct Pair<A, B>: Equatable where A: Equatable, B: Equatable { ... }`.",
     This: "The type being declared or extended. Inside a protocol it stands for the conforming type.",
     type: "Declares a type alias.",
-    extern: "Declares functions implemented elsewhere, for example `extern \"C\" { ... }`.",
+    extern: "Declares functions implemented elsewhere, for example `extern \"C\" { ... }`. Calling one needs an `unsafe` block, unless it is declared with `safe fn`. As a value its type is `unsafe fn(...)`.",
+    safe: "Marks an `extern` function without a body that any arguments are fine for, so it can be called without `unsafe`: `safe fn sqrt(x: f64) -> f64;`.",
+    move: "Makes a closure take the variables it uses by value: `move |x| x + base`. Without it, immutable plain values are copied and everything else is captured by reference. In a bound, `F: move fn(i32)` only accepts functions that hold no references to local variables, for functions that keep them, like `Thread::Spawn`.",
+    str: "Text that belongs to someone else, always written `&str`: a pointer and a length. Literals are `&str`, and `&String` converts to it. It is not null terminated; use `.ToString().Data()` for C, and `std::str::FromC` for text from C.",
     pub: "Makes a declaration visible to other files, and a field or method visible outside its type.",
     virtual: "Declares a method that derived classes can override.",
     override: "Overrides a virtual method of the base class.",
@@ -49,7 +52,7 @@ const KEYWORD_DOCS: Record<string, string> = {
     this: "The current object inside a method.",
     operator: "Declares an operator overload, such as `operator+`, `operator[]` or `operator[]=` (called by `x[i] = value`).",
     asm: "Inline assembly.",
-    unsafe: "`unsafe { ... }` allows operations the compiler cannot check: calling an `unsafe fn`, dereferencing, indexing or deleting a raw pointer, using a `static mut`, inline `asm`, and casts from an integer to a pointer or enum, between unrelated pointer types, from a pointer to a function or between function types. `unsafe fn` marks a function or method whose callers must use an `unsafe` block; its own body is not an unsafe context.",
+    unsafe: "`unsafe { ... }` allows operations the compiler cannot check: calling an `unsafe fn` or an `extern` function, dereferencing, indexing or deleting a raw pointer, using a `static mut`, inline `asm`, and casts from an integer to a pointer or enum, between unrelated pointer types, from a pointer to a function or between function types. `unsafe fn` marks a function or method whose callers must use an `unsafe` block; its own body is not an unsafe context.",
     volatile: "Marks memory accesses that must not be optimized away.",
     async: "Declares an asynchronous function.",
     await: "Waits for an asynchronous result.",
@@ -59,11 +62,11 @@ const KEYWORD_DOCS: Record<string, string> = {
 
 const KEYWORDS = [
     "if", "else", "for", "while", "loop", "match", "return", "break", "continue",
-    "let", "mut", "const", "volatile", "virtual", "override", "fn", "class", "struct", "enum", "extend", "protocol", "where", "type",
-    "use", "extern", "asm", "unsafe", "async", "await", "static", "pub", "as", "operator", "new", "delete",
+    "let", "mut", "move", "const", "volatile", "virtual", "override", "fn", "class", "struct", "enum", "extend", "protocol", "where", "type",
+    "use", "extern", "asm", "unsafe", "safe", "async", "await", "static", "pub", "as", "operator", "new", "delete",
     "in", "include", "this"
 ];
-const TYPES = ["void", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "This"];
+const TYPES = ["void", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "str", "This"];
 const CONSTANTS = ["true", "false", "null", "undefined"];
 const IDENTIFIER = "[A-Za-z_][A-Za-z0-9_]*";
 const LABEL_PATTERN = /^'[A-Za-z_][A-Za-z0-9_]*$/;
@@ -327,7 +330,7 @@ function moduleCompletions(segments: string[], directories: string[]): vscode.Co
 
     if (file) {
         const code = maskNonCode(fs.readFileSync(file, "utf8"));
-        const pattern = /^(?: {4})?pub\s+(?:unsafe\s+)?(fn|class|struct|enum|protocol|type|const|static(?:\s+mut)?)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+        const pattern = /^(?: {4})?pub\s+(?:(?:unsafe|safe)\s+)?(fn|class|struct|enum|protocol|type|const|static(?:\s+mut)?)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
         let match: RegExpExecArray | null;
 
         while ((match = pattern.exec(code)) !== null) {
@@ -860,7 +863,7 @@ function elementType(text: string): string | undefined {
     if (!parsed) return undefined;
     if (parsed.base === "[]" || parsed.base === "Vector") return parsed.args[0];
     if (parsed.base === "Map") return parsed.args[1];
-    if (parsed.base === "String") return "i8";
+    if (parsed.base === "String" || parsed.base === "str") return "u8";
     return undefined;
 }
 
