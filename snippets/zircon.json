@@ -1,7 +1,7 @@
 {
     "Main": {
         "prefix": "main",
-        "body": ["fn Main(args: &mut Vector<String>) -> i32 {", "\t$0", "\t0", "}"],
+        "body": ["fn Main(args: Vector<String>) -> i32 {", "\t$0", "\t0", "}"],
         "description": "Program entry point"
     },
     "Function": {
@@ -81,8 +81,18 @@
     },
     "Include": {
         "prefix": "include",
-        "body": ["#[include \"${1:std/io}\" : *]"],
-        "description": "Include modules"
+        "body": ["#[include \"${1:generated/Table.zir}\" : *]"],
+        "description": "Paste a file"
+    },
+    "Define": {
+        "prefix": "#define",
+        "body": ["#[define ${1:DEBUG}]"],
+        "description": "Define a name for #[if]"
+    },
+    "Embed": {
+        "prefix": "#embed",
+        "body": ["#[embed \"${1:data.bin}\"]"],
+        "description": "Embed a file as bytes"
     },
     "Conditional": {
         "prefix": "#if",

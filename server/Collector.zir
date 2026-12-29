@@ -1,0 +1,741 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::map::Map;
+use std::ptr::SameObject;
+use std::set::Set;
+use server::Items::*;
+use src::AST::*;
+use src::Generic::GenericDeclaration;
+use src::HIR::*;
+use src::HIRLowerer::HIRLowerer;
+use src::Index::{CursorListener, Receiver, ReceiverKind, SemanticIndex};
+use src::Module::{Import, Module};
+use src::Parser::Place;
+use src::Scope::Scope;
+use src::Source::SourceSpan;
+use src::Symbol::{Symbol, SymbolKind};
+
+const RANK_EXPECTED: u32 = 100;
+const RANK_LOCAL: u32 = 200;
+const RANK_MEMBER: u32 = 400;
+const RANK_OWN: u32 = 500;
+const RANK_IMPORTED: u32 = 600;
+const RANK_PRELUDE: u32 = 700;
+pub const RANK_BUILTIN: u32 = 750;
+const RANK_UNLIKELY: u32 = 850;
+const MAX_DEREFERENCES: u32 = 8;
+
+pub class Collector: CursorListener {
+    pub items = Vector<Unique<Item>>(),
+    pub named = false,
+    pub qualified = false,
+    found = Map<String, usize>(),
+    wanted: Option<String>,
+    hidden: String,
+    places: &Vector<Place>,
+    cursor: SourceSpan,
+    expected: Option<&HIRType> = None,
+    layer: u32 = 0,
+    rank: u32 = 0;
+
+    Collector(&mut this, cursor: SourceSpan, places: &Vector<Place>, hidden: &str, wanted: Option<String>) {
+        (this.cursor, this.places, this.hidden, this.wanted) = (cursor, places, hidden.ToString(), wanted);
+    }
+
+    pub fn At(&this, place: Place) -> bool {
+        this.places.Iter().Any(|current| *current == place)
+    }
+
+    pub fn TypesOnly(&this) -> bool {
+        this.At(Place::Type) && !this.At(Place::Expression)
+    }
+
+    pub fn PatternsOnly(&this) -> bool {
+        this.At(Place::Pattern) && !this.At(Place::Expression)
+    }
+
+    pub override fn Receive(&mut this, receiver: &Receiver) -> bool {
+        this.expected = receiver.expected;
+
+        match receiver.kind {
+            ReceiverKind::Member => {
+                this.qualified = true;
+                this.AddMembers(receiver._type.Unwrap(), receiver.mutable);
+            },
+            ReceiverKind::Name => { this.AddPath(receiver.path.Unwrap()); },
+            ReceiverKind::Pattern => { this.AddPattern(receiver._type); },
+            ReceiverKind::Literal => {
+                this.qualified = true;
+                this.AddFields(receiver);
+            },
+            _ => {}
+        }
+
+        !this.items.Empty() && this.Settles()
+    }
+
+    pub virtual fn Settles(&this) -> bool {
+        true
+    }
+
+    pub override fn Argue(&mut this, _index: usize, _type: &HIRType) {}
+
+    pub override fn Miss(&mut this, scope: &mut Scope) {
+        let named = this.At(Place::Statement) || this.At(Place::Expression) || this.At(Place::Condition) || this.At(Place::Type) || this.At(Place::Pattern);
+        if !named || this.qualified || this.wanted.IsSome() { return; }
+        this.named = true;
+        this.AddParameters();
+        this.AddScope(scope, 0);
+    }
+
+    fn AddParameters(&mut this) {
+        let Some(focus) = HIRLowerer::Get().focus.AsRef() else { return; };
+        let Some(declaration) = focus.declaration else { return; };
+        this.rank = RANK_OWN - 50;
+
+        if let Some(function) = focus.function { for name in function.types { this.Add(Unique<Item>(name, KIND_PARAMETER), None); } }
+
+        let types = match declaration.kind {
+            ASTDeclarationKind::Class => (declaration as &ASTClassDeclaration).types.Copy(),
+            ASTDeclarationKind::Structure => (declaration as &ASTStructureDeclaration).types.Copy(),
+            ASTDeclarationKind::Variant => (declaration as &ASTVariantDeclaration).types.Copy(),
+            ASTDeclarationKind::Extend => (declaration as &ASTExtendDeclaration).types.Copy(),
+            _ => Vector<String>()
+        };
+
+        for name in types { this.Add(Unique<Item>(name, KIND_PARAMETER), None); }
+    }
+
+    fn Wants(&this, name: &String) -> bool {
+        if name == &this.hidden { return false; }
+        if let Some(wanted) = this.wanted.AsRef() { wanted == name } else { true }
+    }
+
+    fn Add(&mut this, mut item: Unique<Item>, _type: Option<&HIRType>) {
+        if !this.Wants(&item.label) { return; }
+        (item.layer, item.rank) = (this.layer, this.rank);
+
+        if this.wanted.IsSome() {
+            if let Some(index) = this.found.Lookup(&item.label) { if this.items[index].layer != this.layer { return; } }
+            this.found[item.label.Copy()] = this.items.Length();
+            this.items.PushBack(item);
+            return;
+        }
+
+        if let Some(index) = this.found.Lookup(&item.label) {
+            let known = &mut this.items[index];
+            if known.layer != item.layer || known.call != CallKind::Arguments || item.call != CallKind::Arguments { return; }
+            known.overloads += 1;
+            if known.parameters.Empty() { known.parameters = item.parameters.Copy(); }
+            known.deprecated = known.deprecated && item.deprecated;
+            return;
+        }
+
+        if this.Fits(_type) { item.rank -= if item.rank < RANK_MEMBER { RANK_EXPECTED } else { 50 }; }
+        if item.deprecated { item.rank += 40; }
+        this.found[item.label.Copy()] = this.items.Length();
+        this.items.PushBack(item);
+    }
+
+    fn Fits(&this, _type: Option<&HIRType>) -> bool {
+        let (Some(expected), Some(_type)) = (this.expected, _type) else { return false; };
+        if _type.IsNever() || _type.IsInferred() || expected.IsVoid() { return false; }
+        expected.IsSame(_type) || (expected.IsReference() && expected.Pointee().IsSame(_type))
+    }
+
+    fn AddSymbol(&mut this, name: &String, symbol: &Symbol) {
+        if !this.Wants(name) || !IsName(name) || (this.TypesOnly() && !symbol.NamesType()) || (this.At(Place::Bound) && symbol.kind != SymbolKind::Protocol) { return; }
+
+        if this.PatternsOnly() {
+            let nameable = symbol.NamesType() || symbol.IsMember() || symbol.Constant().IsSome();
+            if !nameable || symbol.kind == SymbolKind::Protocol || symbol.parameter { return; }
+        }
+
+        if symbol.kind == SymbolKind::Declaration && symbol.IsFunction() {
+            let function = symbol.declaration.Unwrap() as &HIRFunctionDeclaration;
+            if function.node.IsNone() || HIRLowerer::Get().unsatisfied.Contains(&function) { return; }
+        }
+
+        if this.wanted.IsSome() && this.AddCallable(name, symbol) { return; }
+        let Some(mut item) = SymbolItem(name, symbol) else { return; };
+        let rank = this.rank;
+        if symbol.kind == SymbolKind::Protocol && !this.TypesOnly() { this.rank = RANK_UNLIKELY; }
+        this.Add(item, SymbolType(symbol));
+        this.rank = rank;
+    }
+
+    fn AddConstructors(&mut this, name: &String, _type: &HIRType) {
+        let lowerer = HIRLowerer::Get();
+        lowerer.CompleteType(_type);
+
+        for constructor in (_type as &HIRClassType).declaration.constructors {
+            if constructor.node.IsNone() || lowerer.unsatisfied.Contains(&constructor) { continue; }
+            let mut item = FunctionItem(constructor, name, true);
+            item.description = String();
+            this.Add(item, None);
+        }
+
+        for (_, generics) in lowerer.generic_methods {
+            for generic in generics {
+                if generic._type.IsNone() || *generic._type.Unwrap() != _type || generic.declaration.kind != ASTDeclarationKind::Function { continue; }
+                let function = generic.declaration as &ASTFunctionDeclaration;
+                if function.constructor { this.Add(SyntaxFunctionItem(function, name, true), None); }
+            }
+        }
+    }
+
+    fn AddSyntaxConstructors(&mut this, name: &String, _class: &ASTClassDeclaration) {
+        for constructor in _class.constructors {
+            let mut item = SyntaxFunctionItem(constructor, name, true);
+            item.generics = if _class.types.Empty() { String() } else { "<" + _class.types.Join(", ") + ">" };
+            item.description = String();
+            this.Add(item, None);
+        }
+    }
+
+    fn AddCallable(&mut this, name: &String, symbol: &Symbol) -> bool {
+        if symbol.IsFunction() || symbol.IsMember() { return false; }
+
+        if symbol.kind == SymbolKind::Generic {
+            if symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Class { this.AddSyntaxConstructors(name, symbol.generic.Unwrap().declaration as &ASTClassDeclaration); }
+            return true;
+        }
+
+        if symbol.kind == SymbolKind::Type {
+            if symbol._type.IsSome() && symbol._type.Unwrap().IsClass() { this.AddConstructors(name, symbol._type.Unwrap()); }
+            return true;
+        }
+
+        if let Some(_type) = SymbolType(symbol) { this.AddCallableValue(name, _type); }
+        true
+    }
+
+    fn AddCallableValue(&mut this, name: &String, _type: &HIRType) {
+        let Some(signature) = HIRLowerer::Get().CallSignature(_type) else { return; };
+        let mut item = Unique<Item>(name, KIND_FUNCTION, if signature._return.IsUnit() || signature._return.IsVoid() { String() } else { signature._return.Name() });
+        item.call = CallKind::Arguments;
+        for parameter in signature.parameters { item.parameters.PushBack(parameter.Name()); }
+        this.Add(item, None);
+    }
+
+    fn AddSymbols(&mut this, name: &String, symbols: &Vector<&Symbol>) {
+        for symbol in symbols { this.AddSymbol(name, symbol); }
+    }
+
+    fn AddModule(&mut this, name: &String, module: &Module) {
+        this.Add(Unique<Item>(name, KIND_MODULE, module.name.Copy()), None);
+    }
+
+    fn AddSyntaxMembers(&mut this, generic: &GenericDeclaration, name: Option<&String>) {
+        if generic.declaration.kind != ASTDeclarationKind::Variant || this.TypesOnly() { return; }
+
+        for member in (generic.declaration as &ASTVariantDeclaration).members {
+            if name.IsSome() && *name.Unwrap() != member.name { continue; }
+            this.Add(SyntaxMemberItem(member, &member.name, &generic.name), None);
+        }
+    }
+
+    fn ExportedNames(&this, module: &Module, visited: &mut Set<*Module>, names: &mut Set<String>) {
+        if !visited.Insert(module) { return; }
+        for name in module.exported { names.Insert(name.Copy()); }
+
+        for import in module.scope.Unwrap().imports {
+            if !import.public { continue; }
+            if !import.glob { names.Insert(import.alias.Copy()); } else if import.path.Empty() && import.module.IsSome() { this.ExportedNames(import.module.Unwrap(), visited, names); } else { this.MemberNames(import, names); }
+        }
+    }
+
+    fn MemberNames(&this, import: &mut Import, names: &mut Set<String>) {
+        let manager = &HIRLowerer::Get().scope_manager;
+
+        if let Some(generic) = manager.OwnerGeneric(import) {
+            for member in (generic.declaration as &ASTVariantDeclaration).members { names.Insert(member.name.Copy()); }
+        } else if let Some(scope) = manager.OwnerScope(import) {
+            for name in scope.Names() { names.Insert(name.Copy()); }
+        }
+    }
+
+    fn AddExported(&mut this, module: &mut Module, name: &String) {
+        let manager = &HIRLowerer::Get().scope_manager;
+        let symbols = manager.Exported(module, name);
+        this.AddSymbols(name, &symbols);
+        if !symbols.Empty() { return; }
+        if let Some(member) = manager.ExportedMember(module, name) { this.AddSyntaxMembers(member.generic, Some(&member.member)); }
+    }
+
+    fn AddExports(&mut this, module: &mut Module) {
+        let (mut visited, mut names) = (Set<*Module>(), Set<String>());
+        this.ExportedNames(module, &mut visited, &mut names);
+        for name in names { this.AddExported(module, name); }
+    }
+
+    fn AddImport(&mut this, import: &mut Import) {
+        let manager = &HIRLowerer::Get().scope_manager;
+
+        if import.NamesModule() {
+            let rank = this.rank;
+            this.rank = RANK_BUILTIN;
+            if !import.optional { this.AddModule(&import.alias, import.module.Unwrap()); }
+            this.rank = rank;
+            return;
+        }
+
+        if !import.glob {
+            let symbols = manager.Find(import.scope, &import.alias, this.cursor);
+            this.AddSymbols(&import.alias, &symbols);
+            if !symbols.Empty() { return; }
+            if let Some(member) = manager.GenericMember(&import.alias, this.cursor) { this.AddSyntaxMembers(member.generic, Some(&member.member)); }
+            return;
+        }
+
+        if import.path.Empty() {
+            if let Some(module) = import.module { this.AddExports(module); }
+            return;
+        }
+
+        if let Some(generic) = manager.OwnerGeneric(import) {
+            this.AddSyntaxMembers(generic, None);
+        } else if let Some(scope) = manager.OwnerScope(import) {
+            for name in scope.Names() { for symbol in scope.Get(name) { if symbol.IsMember() { this.AddSymbol(name, symbol); } } }
+        }
+    }
+
+    fn AddScope(&mut this, scope: &Scope, depth: u32) {
+        let own = scope.module.IsSome();
+        this.rank = if own { RANK_OWN } else if scope.global { RANK_OWN - 50 } else { RANK_LOCAL + (if depth < 50 { depth } else { 50 }) };
+        this.layer = depth * 4;
+        let rank = this.rank;
+
+        for name in scope.Names() {
+            for symbol in scope.Get(name) {
+                if !own && symbol.IsFunction() && !this.IsStatic(symbol) { continue; }
+                this.rank = if symbol.IsFunction() && name == scope.name { RANK_OWN } else { rank };
+                this.AddSymbol(name, symbol);
+            }
+        }
+
+        this.rank = RANK_IMPORTED;
+        this.layer += 1;
+        for import in scope.imports { if !import.glob { this.AddImport(import); } }
+        this.layer += 1;
+        for import in scope.imports { if import.glob { this.AddImport(import); } }
+        this.layer += 1;
+        let Some(module) = scope.module else { return; };
+        let Some(prelude) = module.prelude else { return; };
+        this.rank = RANK_PRELUDE;
+        this.AddExports(prelude);
+    }
+
+    fn IsStatic(&this, symbol: &Symbol) -> bool {
+        if let Some(generic) = symbol.generic { return (generic.declaration as &ASTFunctionDeclaration).instance_kind == ASTInstanceKind::None; }
+        let &parameters = (symbol.declaration.Unwrap() as &HIRFunctionDeclaration).parameters;
+        parameters.Empty() || parameters[0].name != "this"
+    }
+
+    fn AddNames(&mut this) {
+        this.named = true;
+        let manager = &HIRLowerer::Get().scope_manager;
+        let mut level = manager.lambdas.Length();
+        let mut cursor: Option<&Scope> = Some(manager.current);
+        let mut depth: u32 = 0;
+
+        while let Some(scope) = cursor {
+            let current = manager.Enclosing(scope, &mut level);
+            this.AddScope(manager.Located(current, this.cursor), depth);
+            depth += 1;
+            cursor = current.Parent();
+        }
+
+        if this.TypesOnly() && !this.At(Place::Bound) { this.AddParameters(); }
+    }
+
+    fn AddPath(&mut this, path: &ASTPath) {
+        let mut index: usize = 0;
+        while index < path.segments.Length() && path.segments[index].span.start != this.cursor.start { index += 1; }
+        if index == path.segments.Length() { return; }
+
+        if this.wanted.IsSome() && !path.segments[index].types.Empty() {
+            let _type = this.TypeAt(path, index);
+
+            if _type.IsSome() && _type.Unwrap().IsClass() {
+                this.AddConstructors(&path.segments[index].name, _type.Unwrap());
+                return;
+            }
+        }
+
+        if index == 0 && !path.absolute {
+            if this.At(Place::Condition) && this.expected.IsNone() { this.expected = Some(HIRLowerer::Get().context.BooleanType()); }
+            if this.PatternsOnly() && this.wanted.IsNone() && path.segments.Length() == 1 && path.segments[0].types.Empty() { return; }
+            this.AddNames();
+            if path.segments.Length() == 1 && !this.TypesOnly() { this.AddExpectedMembers(); }
+            return;
+        }
+
+        this.qualified = true;
+        this.AddQualified(path, index);
+    }
+
+    fn TypeAt(&this, path: &ASTPath, index: usize) -> Option<&HIRType> {
+        if index + 1 != path.segments.Length() { return None; }
+        let manager = &HIRLowerer::Get().scope_manager;
+        for symbol in manager.ResolveType(path, true) { return symbol._type; }
+        None
+    }
+
+    fn AddExpectedMembers(&mut this) {
+        if let Some(expected) = this.expected { this.AddMembersOf(expected, &Set<String>()); }
+    }
+
+    fn AddMembersOf(&mut this, mut _type: &HIRType, covered: &Set<String>) {
+        while _type.IsReference() { _type = _type.Pointee(); }
+        if !_type.IsVariant() && !_type.IsEnumeration() { return; }
+        let lowerer = HIRLowerer::Get();
+        lowerer.CompleteType(_type);
+        let declaration = lowerer.NominalDeclaration(_type);
+        if declaration.IsNone() { return; }
+        let mut owner = _type.Name();
+        if let Some(end) = owner.Find('<') { owner = owner.SubString(0, end); }
+        let (rank, layer, expected) = (this.rank, this.layer, this.expected);
+        (this.rank, this.layer, this.expected) = (RANK_EXPECTED, 0, None);
+
+        if _type.IsEnumeration() {
+            for member in (_type as &HIREnumerationType).declaration.members { this.AddMemberOf(&owner, &member.name, _type, covered, Unique<Item>(&member.name, KIND_MEMBER, _type.Name())); }
+        } else {
+            for member in (_type as &HIRVariantType).declaration.members { this.AddMemberOf(&owner, &member.name, _type, covered, MemberItem(member, &member.name)); }
+        }
+
+        (this.rank, this.layer, this.expected) = (rank, layer, expected);
+    }
+
+    fn AddMemberOf(&mut this, owner: &String, name: &String, _type: &HIRType, covered: &Set<String>, mut item: Unique<Item>) {
+        if covered.Contains(name) { return; }
+        let bare = HIRLowerer::Get().scope_manager.NamesMember(name, this.cursor);
+        if !bare { item.label = owner + "::" + name; }
+
+        if bare {
+            if let Some(index) = this.found.Lookup(name) {
+                this.items[index].rank = this.rank;
+                return;
+            }
+        }
+
+        this.Add(item, None);
+    }
+
+    fn AddPattern(&mut this, _type: Option<&HIRType>) {
+        let mut covered = Set<String>();
+        this.named = true;
+
+        if let Some(_match) = SemanticIndex::Get()._match {
+            let mut own = false;
+            for arm in _match.arms { own = own || (arm.pattern.span.start <= this.cursor.start && this.cursor.start <= arm.body.span.end); }
+
+            if own {
+                for arm in _match.arms { if arm.guard.IsNone() && arm.pattern.span.start != this.cursor.start { Collector::Cover(arm.pattern, &mut covered); } }
+            }
+        }
+
+        if let Some(_type) = _type {
+            this.AddMembersOf(_type, &covered);
+            let mut target = _type;
+            while target.IsReference() { target = target.Pointee(); }
+
+            if target.IsBoolean() {
+                (this.rank, this.layer) = (RANK_EXPECTED, 0);
+                for name in ["true", "false"] { if !covered.Contains(name.ToString()) { this.Add(Unique<Item>(name, KIND_KEYWORD), None); } }
+            }
+        }
+
+        this.expected = None;
+        this.AddNames();
+    }
+
+    fn Cover(pattern: &ASTPattern, covered: &mut Set<String>) {
+        match pattern.kind {
+            ASTPatternKind::Path => { covered.Insert((pattern as &ASTPathPattern).path.segments.Back().Unwrap().name.Copy()); },
+            ASTPatternKind::Identifier => { covered.Insert((pattern as &ASTIdentifierPattern).name.Copy()); },
+            ASTPatternKind::Literal => { covered.Insert((pattern as &ASTLiteralPattern).literal.ToString()); },
+            ASTPatternKind::Or => { for inner in (pattern as &ASTOrPattern).patterns { Collector::Cover(inner, covered); } },
+            ASTPatternKind::Variant => {
+                let variant = pattern as &ASTVariantPattern;
+                if variant.patterns.Iter().Any(|inner| !Collector::TakesAll(inner)) { return; }
+                covered.Insert(variant.path.segments.Back().Unwrap().name.Copy());
+            },
+            ASTPatternKind::Structure => {
+                let structure = pattern as &ASTStructurePattern;
+                if structure.patterns.Iter().Any(|inner| !Collector::TakesAll(inner)) { return; }
+                covered.Insert(structure.path.segments.Back().Unwrap().name.Copy());
+            },
+            _ => {}
+        }
+    }
+
+    fn TakesAll(pattern: &ASTPattern) -> bool {
+        match pattern.kind {
+            ASTPatternKind::Identifier | ASTPatternKind::Wildcard | ASTPatternKind::Rest => true,
+            ASTPatternKind::Field => Collector::TakesAll((pattern as &ASTFieldPattern).pattern),
+            ASTPatternKind::Tuple => !(pattern as &ASTTuplePattern).patterns.Iter().Any(|inner| !Collector::TakesAll(inner)),
+            _ => false
+        }
+    }
+
+    fn AddField(&mut this, name: &String, description: String, span: SourceSpan) {
+        let mut item = Unique<Item>(name, KIND_FIELD, description);
+        if !this.PatternsOnly() { item.snippet = name + ": $0"; }
+        item.documentation = CommentOf(span);
+        this.Add(item, None);
+    }
+
+    fn AddFields(&mut this, receiver: &Receiver) {
+        let mut given = Set<String>();
+        this.rank = RANK_LOCAL;
+
+        if let Some(literal) = receiver.literal {
+            for (name, _) in literal.fields { given.Insert(name.Copy()); }
+        } else if let Some(structure) = receiver.structure {
+            for pattern in structure.patterns { if pattern.kind == ASTPatternKind::Field { given.Insert((pattern as &ASTFieldPattern).name.Copy()); } }
+        }
+
+        if let Some(member) = receiver.member {
+            for field in member.fields { if !given.Contains(&field.name) { this.AddField(&field.name, field._type.Name(), field.span); } }
+            return;
+        }
+
+        let _type = receiver._type.Unwrap();
+        if !_type.HasFields() { return; }
+        let private = HIRLowerer::Get().IsCurrentType(_type);
+
+        for field in _type.Fields() {
+            if given.Contains(&field.name) || (!field.public && !private) { continue; }
+            this.rank = if field.initializer.IsSome() { RANK_LOCAL + 50 } else { RANK_LOCAL };
+            this.AddField(&field.name, field._type.Name(), field.span);
+        }
+    }
+
+    fn AddMethod(&mut this, mut item: Unique<Item>, mutable: bool, _type: Option<&HIRType>) {
+        if item.static_member { return; }
+        let rank = this.rank;
+        if item.mutating && !mutable { this.rank += 60; }
+        this.Add(item, _type);
+        this.rank = rank;
+    }
+
+    fn AddHolder(&mut this, holder: &HIRType, mutable: bool) {
+        let lowerer = HIRLowerer::Get();
+        let private = lowerer.IsCurrentType(holder);
+        let closure = holder.IsStructure() && (holder as &HIRStructureType).declaration.closure.IsSome();
+
+        if holder.HasFields() && !closure {
+            for field in holder.Fields() {
+                if (!field.public && !private) || !this.Wants(&field.name) { continue; }
+                if this.wanted.IsSome() {
+                    this.AddCallableValue(&field.name, field._type);
+                    continue;
+                }
+
+                let mut item = Unique<Item>(&field.name, KIND_FIELD, field._type.Name());
+                item.documentation = CommentOf(field.span);
+                this.Add(item, Some(field._type));
+            }
+        }
+
+        this.rank += 5;
+
+        if holder.HasMethods() {
+            for method in holder.Methods() {
+                if (!method.public && !private) || !IsName(&method.name) || !this.Wants(&method.name) || lowerer.unsatisfied.Contains(&(method as &HIRFunctionDeclaration)) { continue; }
+                this.AddMethod(FunctionItem(method, &method.name, true), mutable, Some(method._return));
+            }
+        }
+
+        for (name, generics) in lowerer.generic_methods {
+            if !IsName(name) || !this.Wants(name) { continue; }
+
+            for generic in generics {
+                if generic._type.IsNone() || *generic._type.Unwrap() != holder || generic.declaration.kind != ASTDeclarationKind::Function { continue; }
+                let function = generic.declaration as &ASTFunctionDeclaration;
+                if function.constructor || (!function.public && !generic.inherited && !private) { continue; }
+                this.AddMethod(SyntaxFunctionItem(function, name, true), mutable, None);
+            }
+        }
+
+        this.rank -= 5;
+    }
+
+    fn AddExtensions(&mut this, _type: &HIRType, mutable: bool) {
+        let lowerer = HIRLowerer::Get();
+        let mut names = Set<String>();
+        for name in lowerer.extension_registry.Names(_type) { names.Insert(name.Copy()); }
+
+        for _extend in lowerer.generic_extensions {
+            if _type.IsReference() || !(_type.IsPointer() || _type.IsSlice() || _type.IsTuple()) { break; }
+            let bindings = lowerer.MatchExtension(_extend, _type);
+            if bindings.Empty() || !lowerer.ExtensionBoundsHold(_extend, &bindings) { continue; }
+            for method in _extend.methods { names.Insert(method.name.Copy()); }
+
+            for _protocol in lowerer.AllProtocols(lowerer.ResolveProtocols(&_extend.protocols)) {
+                for method in _protocol.node.methods { names.Insert(method.name.Copy()); }
+            }
+        }
+
+        this.rank += 10;
+
+        for name in names {
+            if !IsName(name) || !this.Wants(name) { continue; }
+            for method in lowerer.ExtensionCandidates(_type, name) { if !lowerer.unsatisfied.Contains(&method) { this.AddMethod(FunctionItem(method, name, true), mutable, Some(method._return)); } }
+        }
+
+        for (name, generics) in lowerer.generic_methods {
+            if !names.Contains(name) || !IsName(name) || !this.Wants(name) { continue; }
+
+            for generic in generics {
+                if generic._type.IsNone() || *generic._type.Unwrap() != _type || generic.declaration.kind != ASTDeclarationKind::Function { continue; }
+                this.AddMethod(SyntaxFunctionItem(generic.declaration as &ASTFunctionDeclaration, name, true), mutable, None);
+            }
+        }
+
+        this.rank -= 10;
+    }
+
+    fn AddBuiltin(&mut this, name: &str, description: String) {
+        let mut item = Unique<Item>(name, KIND_METHOD, description);
+        item.call = CallKind::Arguments;
+        this.Add(item, None);
+    }
+
+    fn AddMembers(&mut this, receiver: &HIRType, mut mutable: bool) {
+        let lowerer = HIRLowerer::Get();
+        let mut _type = lowerer.DefaultType(receiver);
+        if _type.IsReference() { mutable = true; }
+        let mut original = _type;
+        while original.IsReference() { original = original.Pointee(); }
+
+        for step in 0..MAX_DEREFERENCES {
+            while _type.IsReference() {
+                mutable = mutable && _type.IsMutable();
+                _type = _type.Pointee();
+            }
+
+            if _type.IsNever() || _type.IsVoid() || _type.IsInferred() { break; }
+            lowerer.CompleteType(_type);
+            (this.rank, this.layer) = (RANK_MEMBER + (if step < 4 { step } else { 4 }) * 20, step * 10);
+            let mut current = Some(_type);
+
+            while let Some(holder) = current {
+                this.AddHolder(holder, mutable);
+                this.layer += 1;
+                if this.layer % 10 < 5 { this.rank += 1; }
+                current = if holder.IsClass() { (holder as &HIRClassType).declaration.parent } else { None };
+            }
+
+            this.AddExtensions(_type, mutable);
+
+            if _type.IsArray() {
+                this.layer += 1;
+                this.AddExtensions(lowerer.context.SliceType(_type.Element(), true), mutable);
+            }
+
+            if _type.IsArray() || _type.IsSlice() {
+                this.AddBuiltin("Length", "usize".ToString());
+                if !_type.IsText() { this.AddBuiltin("Data", (if _type.IsSlice() && !_type.IsMutable() { "*" } else { "*mut " }) + _type.Element().Name()); }
+            }
+
+            if _type.IsTuple() {
+                let &elements = (_type as &HIRTupleType).elements;
+                for i in 0..elements.Length() { this.Add(Unique<Item>(i.ToString(), KIND_FIELD, elements[i].Name()), Some(elements[i])); }
+            }
+
+            let candidates = lowerer.DerefCandidates(_type);
+            if candidates.Empty() { break; }
+            mutable = mutable && candidates.Iter().Any(|candidate| candidate._return.IsMutable());
+            _type = candidates[0]._return;
+        }
+
+        if this.items.Empty() && (original.IsNever() || original.IsVoid() || original.IsInferred()) { return; }
+        if original.HasSpecialMembers() && !lowerer.IsClonable(original) { return; }
+        this.rank = RANK_MEMBER + 90;
+        this.AddBuiltin("Copy", original.Name());
+    }
+
+    fn AddQualified(&mut this, path: &ASTPath, index: usize) {
+        let lowerer = HIRLowerer::Get();
+        let manager = &lowerer.scope_manager;
+        let last = index + 1 == path.segments.Length();
+        this.rank = RANK_MEMBER;
+
+        if let Some(scope) = manager.ResolvePrefix(path, index) {
+            if scope.module.IsSome() && !SameObject(scope, manager.ScopeOf(this.cursor)) {
+                this.AddExports(scope.module.Unwrap());
+                return;
+            }
+
+            if scope.module.IsSome() { this.AddScope(scope, 0); }
+
+            for name in scope.Names() {
+                for symbol in scope.Get(name) {
+                    if !manager.IsReachable(symbol, scope.owner) || symbol.parameter || name == "This" || (symbol.IsFunction() && name == scope.name) { continue; }
+                    this.rank = if symbol.IsFunction() && !this.IsStatic(symbol) { RANK_MEMBER + 80 } else { RANK_MEMBER };
+                    this.AddSymbol(name, symbol);
+                }
+            }
+        } else if index > 0 {
+            this.AddGenericMembers(path, index);
+        }
+
+        if !last { return; }
+        let Some(_type) = manager.OwnerType(path) else { return; };
+        this.AddTypeExtensions(_type);
+    }
+
+    fn AddGenericMembers(&mut this, path: &ASTPath, index: usize) {
+        let manager = &HIRLowerer::Get().scope_manager;
+        let name = &path.segments[index - 1].name;
+
+        if index > 1 || path.absolute {
+            let Some(scope) = manager.ResolvePrefix(path, index - 1) else { return; };
+            for symbol in manager.Visible(scope, name, this.cursor) { if symbol.kind == SymbolKind::Generic { this.AddSyntaxMembers(symbol.generic.Unwrap(), None); } }
+            return;
+        }
+
+        let mut cursor: Option<&Scope> = Some(manager.current);
+
+        while let Some(scope) = cursor {
+            let symbols = manager.Find(manager.Located(scope, this.cursor), name, this.cursor);
+            for symbol in symbols { if symbol.kind == SymbolKind::Generic { this.AddSyntaxMembers(symbol.generic.Unwrap(), None); } }
+            if !symbols.Empty() { return; }
+            cursor = scope.Parent();
+        }
+    }
+
+    fn AddTypeExtensions(&mut this, _type: &HIRType) {
+        let lowerer = HIRLowerer::Get();
+        let manager = &lowerer.scope_manager;
+        for _extend in lowerer.generic_extensions { for method in _extend.methods { lowerer.InstantiateExtensions(_type, &method.name); } }
+
+        for name in lowerer.extension_registry.ScopeNames(_type) {
+            for scope in lowerer.extension_registry.Scopes(_type, &name) {
+                let local = SameObject(manager.HomeOf(scope), manager.ScopeOf(this.cursor));
+
+                for symbol in scope.Get(&name) {
+                    if (!local && !manager.IsPublic(symbol)) || symbol.parameter || name == "This" { continue; }
+                    this.rank = if symbol.IsFunction() && !this.IsStatic(symbol) { RANK_MEMBER + 80 } else { RANK_MEMBER };
+                    this.AddSymbol(&name, symbol);
+                }
+            }
+        }
+    }
+}

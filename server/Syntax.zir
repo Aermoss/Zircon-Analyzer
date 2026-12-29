@@ -1,0 +1,593 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::map::Map;
+use src::AST::*;
+use src::Source::{SourceFile, SourceSpan};
+use src::Unit::Unit;
+
+pub fn Holds(outer: SourceSpan, offset: u32) -> bool {
+    outer.start <= offset && offset <= outer.end
+}
+
+pub fn Encloses(outer: SourceSpan, inner: SourceSpan) -> bool {
+    outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
+}
+
+pub fn Joined(first: SourceSpan, last: SourceSpan) -> SourceSpan {
+    SourceSpan { file: first.file, start: first.start, end: last.end }
+}
+
+pub class Walker {
+    pub parents = Vector<&ASTNode>();
+
+    Walker(&mut this) {}
+
+    virtual ~Walker(&mut this) {}
+
+    pub virtual fn Enter(&mut this, _node: &ASTNode) -> bool {
+        true
+    }
+
+    pub fn Unit(&mut this, unit: &Unit, file: u32) {
+        for declaration in unit.declarations { if declaration.extent.file == file { this.Declaration(declaration); } }
+    }
+
+    fn Begin(&mut this, node: &ASTNode) -> bool {
+        if !this.Enter(node) { return false; }
+        this.parents.PushBack(node);
+        true
+    }
+
+    fn End(&mut this) {
+        this.parents.PopBack();
+    }
+
+    pub fn Declaration(&mut this, declaration: &ASTDeclaration) {
+        if !this.Begin(declaration) { return; }
+
+        match declaration.kind {
+            ASTDeclarationKind::Function => { this.Function(declaration as &ASTFunctionDeclaration); },
+            ASTDeclarationKind::Parameter => {
+                let parameter = declaration as &ASTParameterDeclaration;
+                if let Some(pattern) = parameter.pattern { this.Pattern(pattern); }
+                if let Some(_type) = parameter._type { this.Type(_type); }
+            },
+            ASTDeclarationKind::Field => {
+                let field = declaration as &ASTFieldDeclaration;
+                if let Some(_type) = field._type { this.Type(_type); }
+                if let Some(initializer) = field.initializer { this.Expression(initializer); }
+            },
+            ASTDeclarationKind::Class => {
+                let _class = declaration as &ASTClassDeclaration;
+                this.Bounds(&_class.bounds);
+                this.Types(&_class.inherits);
+                this.Conditions(&_class.conditions);
+                for field in _class.fields { this.Declaration(field); }
+                this.Members(&_class.aliases, &_class.constants, &_class.constructors);
+                if let Some(destructor) = _class.destructor { this.Declaration(destructor); }
+                for method in _class.methods { this.Declaration(method); }
+            },
+            ASTDeclarationKind::Structure => {
+                let structure = declaration as &ASTStructureDeclaration;
+                this.Bounds(&structure.bounds);
+                this.Types(&structure.protocols);
+                this.Conditions(&structure.conditions);
+                for field in structure.fields { this.Declaration(field); }
+                this.Members(&structure.aliases, &structure.constants, &structure.methods);
+            },
+            ASTDeclarationKind::Enumeration => {
+                let enumeration = declaration as &ASTEnumerationDeclaration;
+                if let Some(underlying) = enumeration.underlying_type { this.Type(underlying); }
+                this.Types(&enumeration.protocols);
+                for member in enumeration.members { this.Declaration(member); }
+                this.Members(&Vector<&ASTTypeDeclaration>(), &enumeration.constants, &enumeration.methods);
+            },
+            ASTDeclarationKind::EnumerationMember => {
+                if let Some(value) = (declaration as &ASTEnumerationMember).value { this.Expression(value); }
+            },
+            ASTDeclarationKind::Variant => {
+                let variant = declaration as &ASTVariantDeclaration;
+                this.Bounds(&variant.bounds);
+                this.Types(&variant.protocols);
+                this.Conditions(&variant.conditions);
+                for member in variant.members { this.Declaration(member); }
+                this.Members(&variant.aliases, &variant.constants, &variant.methods);
+            },
+            ASTDeclarationKind::VariantMember => {
+                for field in (declaration as &ASTVariantMember).fields { this.Type(field._type); }
+            },
+            ASTDeclarationKind::Constant => {
+                let constant = declaration as &ASTConstantDeclaration;
+                this.Type(constant._type);
+                this.Expression(constant.initializer);
+            },
+            ASTDeclarationKind::Static => {
+                let _static = declaration as &ASTStaticDeclaration;
+                this.Type(_static._type);
+                if let Some(initializer) = _static.initializer { this.Expression(initializer); }
+            },
+            ASTDeclarationKind::Extend => {
+                let _extend = declaration as &ASTExtendDeclaration;
+                this.Bounds(&_extend.bounds);
+                this.Type(_extend._type);
+                this.Types(&_extend.protocols);
+                this.Members(&_extend.aliases, &_extend.constants, &_extend.methods);
+            },
+            ASTDeclarationKind::Protocol => {
+                let _protocol = declaration as &ASTProtocolDeclaration;
+                this.Types(&_protocol.parents);
+                this.Members(&_protocol.associated, &Vector<&ASTConstantDeclaration>(), &_protocol.methods);
+            },
+            ASTDeclarationKind::Type => {
+                if let Some(_type) = (declaration as &ASTTypeDeclaration)._type { this.Type(_type); }
+            },
+            ASTDeclarationKind::Extern => {
+                for nested in (declaration as &ASTExternDeclaration).declarations { this.Declaration(nested); }
+            },
+            _ => {}
+        }
+
+        this.End();
+    }
+
+    fn Members(&mut this, aliases: &Vector<&ASTTypeDeclaration>, constants: &Vector<&ASTConstantDeclaration>, functions: &Vector<&ASTFunctionDeclaration>) {
+        for alias in aliases { this.Declaration(alias); }
+        for constant in constants { this.Declaration(constant); }
+        for function in functions { this.Declaration(function); }
+    }
+
+    fn Types(&mut this, types: &Vector<&ASTType>) {
+        for _type in types { this.Type(_type); }
+    }
+
+    fn Bounds(&mut this, bounds: &Vector<Vector<&ASTType>>) {
+        for types in bounds { this.Types(types); }
+    }
+
+    fn Conditions(&mut this, conditions: &Vector<(&ASTType, Vector<&ASTType>)>) {
+        for condition in conditions {
+            this.Type(condition.0);
+            this.Types(&condition.1);
+        }
+    }
+
+    fn Function(&mut this, function: &ASTFunctionDeclaration) {
+        this.Bounds(&function.bounds);
+        for parameter in function.parameters { this.Declaration(parameter); }
+        if let Some(_return) = function._return { this.Type(_return); }
+        this.Conditions(&function.where_clauses);
+        for constructor in function.constructors { this.Expression(constructor); }
+        if let Some(body) = function.body { this.Expression(body); }
+    }
+
+    pub fn Statement(&mut this, statement: &ASTStatement) {
+        if statement.kind == ASTStatementKind::Variable && (statement as &ASTLetStatement).let_kind == ASTLetKind::Parameter { return; }
+        if !this.Begin(statement) { return; }
+
+        match statement.kind {
+            ASTStatementKind::Variable => {
+                let _let = statement as &ASTLetStatement;
+                this.Pattern(_let.pattern);
+                if let Some(_type) = _let._type { this.Type(_type); }
+                if let Some(initializer) = _let.initializer { this.Expression(initializer); }
+                if let Some(body) = _let.else_body { this.Expression(body); }
+            },
+            ASTStatementKind::Expression => { this.Expression((statement as &ASTExpressionStatement).expression); },
+            ASTStatementKind::Assembly => {
+                for operand in (statement as &ASTAssemblyStatement).inputs { this.Expression(operand.expression); }
+                for operand in (statement as &ASTAssemblyStatement).outputs { this.Expression(operand.expression); }
+            },
+            ASTStatementKind::Use => { this.Declaration((statement as &ASTUseStatement).declaration); }
+        }
+
+        this.End();
+    }
+
+    pub fn Expression(&mut this, expression: &ASTExpression) {
+        if !this.Begin(expression) { return; }
+
+        match expression.kind {
+            ASTExpressionKind::Literal => { this.Literal(expression as &ASTLiteral); },
+            ASTExpressionKind::Path => { this.Path((expression as &ASTPathExpression).path); },
+            ASTExpressionKind::Unary => { this.Expression((expression as &ASTUnaryExpression).operand); },
+            ASTExpressionKind::Binary => {
+                this.Expression((expression as &ASTBinaryExpression).left);
+                this.Expression((expression as &ASTBinaryExpression).right);
+            },
+            ASTExpressionKind::Call => {
+                this.Expression((expression as &ASTCallExpression).expression);
+                for argument in (expression as &ASTCallExpression).arguments { this.Expression(argument); }
+            },
+            ASTExpressionKind::PackSplat => { this.Expression((expression as &ASTPackSplatExpression).expression); },
+            ASTExpressionKind::MemberAccess => {
+                this.Expression((expression as &ASTMemberAccessExpression).expression);
+                this.Types(&(expression as &ASTMemberAccessExpression).types);
+            },
+            ASTExpressionKind::TupleAccess => { this.Expression((expression as &ASTTupleAccessExpression).expression); },
+            ASTExpressionKind::IndexAccess => {
+                this.Expression((expression as &ASTIndexAccessExpression).expression);
+                this.Expression((expression as &ASTIndexAccessExpression).index);
+            },
+            ASTExpressionKind::Cast => {
+                this.Expression((expression as &ASTCastExpression).expression);
+                this.Type((expression as &ASTCastExpression).target);
+            },
+            ASTExpressionKind::Assignment => {
+                this.Expression((expression as &ASTAssignmentExpression).left);
+                this.Expression((expression as &ASTAssignmentExpression).right);
+            },
+            ASTExpressionKind::Await => { this.Expression((expression as &ASTAwaitExpression).expression); },
+            ASTExpressionKind::Range => {
+                if let Some(start) = (expression as &ASTRangeExpression).start { this.Expression(start); }
+                if let Some(end) = (expression as &ASTRangeExpression).end { this.Expression(end); }
+            },
+            ASTExpressionKind::Block => {
+                for statement in (expression as &ASTBlockExpression).statements { this.Statement(statement); }
+                if let Some(tail) = (expression as &ASTBlockExpression).tail { this.Expression(tail); }
+            },
+            ASTExpressionKind::If => {
+                this.Condition((expression as &ASTIfExpression).condition);
+                this.Expression((expression as &ASTIfExpression).body);
+                if let Some(_else) = (expression as &ASTIfExpression)._else { this.Expression(_else); }
+            },
+            ASTExpressionKind::While => {
+                this.Condition((expression as &ASTWhileExpression).condition);
+                this.Expression((expression as &ASTWhileExpression).body);
+                if let Some(_else) = (expression as &ASTWhileExpression)._else { this.Expression(_else); }
+            },
+            ASTExpressionKind::Loop => { this.Expression((expression as &ASTLoopExpression).body); },
+            ASTExpressionKind::For => {
+                this.Pattern((expression as &ASTForExpression).pattern);
+                this.Expression((expression as &ASTForExpression).iterable);
+                this.Expression((expression as &ASTForExpression).body);
+            },
+            ASTExpressionKind::Match => {
+                this.Expression((expression as &ASTMatchExpression).target);
+
+                for arm in (expression as &ASTMatchExpression).arms {
+                    this.Pattern(arm.pattern);
+                    if let Some(guard) = arm.guard { this.Expression(guard); }
+                    this.Expression(arm.body);
+                }
+            },
+            ASTExpressionKind::Return => { if let Some(value) = (expression as &ASTReturnExpression).value { this.Expression(value); } },
+            ASTExpressionKind::Break => { if let Some(value) = (expression as &ASTBreakExpression).value { this.Expression(value); } },
+            ASTExpressionKind::Try => { this.Expression((expression as &ASTTryExpression).expression); },
+            ASTExpressionKind::Lambda => { this.Function((expression as &ASTLambdaExpression).function); },
+            ASTExpressionKind::Continue => {}
+        }
+
+        this.End();
+    }
+
+    fn Literal(&mut this, literal: &ASTLiteral) {
+        match literal.kind {
+            ASTLiteralKind::Array => {
+                for element in (literal as &ASTArrayLiteral).elements { this.Expression(element); }
+                if let Some(count) = (literal as &ASTArrayLiteral).count { this.Expression(count); }
+            },
+            ASTLiteralKind::Tuple => { for element in (literal as &ASTTupleLiteral).elements { this.Expression(element); } },
+            ASTLiteralKind::Structure => {
+                let structure = literal as &ASTStructureLiteral;
+                this.Expression(structure.target);
+                for (_, value) in structure.fields { this.Expression(*value); }
+                if let Some(base) = structure.base { this.Expression(base); }
+            },
+            _ => {}
+        }
+    }
+
+    fn Condition(&mut this, condition: &ASTCondition) {
+        if let Some(pattern) = condition.pattern { this.Pattern(pattern); }
+        this.Expression(condition.expression);
+    }
+
+    pub fn Pattern(&mut this, pattern: &ASTPattern) {
+        if !this.Begin(pattern) { return; }
+
+        match pattern.kind {
+            ASTPatternKind::Literal => { this.Expression((pattern as &ASTLiteralPattern).literal); },
+            ASTPatternKind::Range => {
+                if let Some(start) = (pattern as &ASTRangePattern).start { this.Expression(start); }
+                if let Some(end) = (pattern as &ASTRangePattern).end { this.Expression(end); }
+            },
+            ASTPatternKind::Tuple => { this.Patterns(&(pattern as &ASTTuplePattern).patterns); },
+            ASTPatternKind::Array => { this.Patterns(&(pattern as &ASTArrayPattern).patterns); },
+            ASTPatternKind::Field => { this.Pattern((pattern as &ASTFieldPattern).pattern); },
+            ASTPatternKind::Structure => {
+                this.Path((pattern as &ASTStructurePattern).path);
+                this.Patterns(&(pattern as &ASTStructurePattern).patterns);
+            },
+            ASTPatternKind::Variant => {
+                this.Path((pattern as &ASTVariantPattern).path);
+                this.Patterns(&(pattern as &ASTVariantPattern).patterns);
+            },
+            ASTPatternKind::Path => { this.Path((pattern as &ASTPathPattern).path); },
+            ASTPatternKind::Or => { this.Patterns(&(pattern as &ASTOrPattern).patterns); },
+            _ => {}
+        }
+
+        this.End();
+    }
+
+    fn Patterns(&mut this, patterns: &Vector<&ASTPattern>) {
+        for pattern in patterns { this.Pattern(pattern); }
+    }
+
+    pub fn Type(&mut this, _type: &ASTType) {
+        if !this.Begin(_type) { return; }
+
+        match _type.kind {
+            ASTTypeKind::Path => { this.Path((_type as &ASTPathType).path); },
+            ASTTypeKind::Pointer => { this.Type((_type as &ASTPointerType).pointee); },
+            ASTTypeKind::Reference => { this.Type((_type as &ASTReferenceType).pointee); },
+            ASTTypeKind::Array => {
+                this.Type((_type as &ASTArrayType).element);
+                if let Some(length) = (_type as &ASTArrayType).length { this.Expression(length); }
+            },
+            ASTTypeKind::Tuple => { this.Types(&(_type as &ASTTupleType).elements); },
+            ASTTypeKind::Function => {
+                this.Types(&(_type as &ASTFunctionType).parameters);
+                if let Some(_return) = (_type as &ASTFunctionType)._return { this.Type(_return); }
+            },
+            ASTTypeKind::Never => {}
+        }
+
+        this.End();
+    }
+
+    fn Path(&mut this, path: &ASTPath) {
+        if !this.Begin(path) { return; }
+        for segment in path.segments { this.Types(&segment.types); }
+        this.End();
+    }
+}
+
+pub struct Definition {
+    pub declaration: &ASTDeclaration,
+    pub owner: Option<&ASTDeclaration>,
+    pub field: Option<&ASTVariantField>,
+    pub parameter: Option<usize>
+}
+
+pub class Definitions {
+    pub serial: usize,
+    items = Map<u32, Definition>();
+
+    Definitions(&mut this, unit: &Unit, file: u32, serial: usize) {
+        this.serial = serial;
+        for declaration in unit.declarations { if declaration.extent.file == file { this.Add(declaration, None); } }
+    }
+
+    pub fn At(&this, start: u32) -> Option<Definition> {
+        Some(*this.items.Get(&start)?)
+    }
+
+    fn Add(&mut this, declaration: &ASTDeclaration, owner: Option<&ASTDeclaration>) {
+        if declaration.kind != ASTDeclarationKind::Extend && declaration.kind != ASTDeclarationKind::Extern {
+            this.items.Insert(declaration.name_span.start, Definition { declaration: declaration, owner: owner, field: None, parameter: None });
+        }
+
+        for i in 0..declaration.type_spans.Length() {
+            this.items.Insert(declaration.type_spans[i].1.start, Definition { declaration: declaration, owner: owner, field: None, parameter: Some(i) });
+        }
+
+        if declaration.kind == ASTDeclarationKind::VariantMember {
+            for field in (declaration as &ASTVariantMember).fields {
+                if field.span.end != 0 { this.items.Insert(field.span.start, Definition { declaration: declaration, owner: owner, field: Some(field), parameter: None }); }
+            }
+        }
+
+        for member in MembersOf(declaration) { this.Add(member, Some(declaration)); }
+    }
+}
+
+pub fn MembersOf(declaration: &ASTDeclaration) -> Vector<&ASTDeclaration> {
+    let mut members = Vector<&ASTDeclaration>();
+
+    match declaration.kind {
+        ASTDeclarationKind::Function => { for parameter in (declaration as &ASTFunctionDeclaration).parameters { members.PushBack(parameter); } },
+        ASTDeclarationKind::Class => {
+            let _class = declaration as &ASTClassDeclaration;
+            for field in _class.fields { members.PushBack(field); }
+            for alias in _class.aliases { members.PushBack(alias); }
+            for constant in _class.constants { members.PushBack(constant); }
+            for constructor in _class.constructors { members.PushBack(constructor); }
+            if let Some(destructor) = _class.destructor { members.PushBack(destructor); }
+            for method in _class.methods { members.PushBack(method); }
+        },
+        ASTDeclarationKind::Structure => {
+            let structure = declaration as &ASTStructureDeclaration;
+            for field in structure.fields { members.PushBack(field); }
+            for alias in structure.aliases { members.PushBack(alias); }
+            for constant in structure.constants { members.PushBack(constant); }
+            for method in structure.methods { members.PushBack(method); }
+        },
+        ASTDeclarationKind::Enumeration => {
+            let enumeration = declaration as &ASTEnumerationDeclaration;
+            for member in enumeration.members { members.PushBack(member); }
+            for constant in enumeration.constants { members.PushBack(constant); }
+            for method in enumeration.methods { members.PushBack(method); }
+        },
+        ASTDeclarationKind::Variant => {
+            let variant = declaration as &ASTVariantDeclaration;
+            for member in variant.members { members.PushBack(member); }
+            for alias in variant.aliases { members.PushBack(alias); }
+            for constant in variant.constants { members.PushBack(constant); }
+            for method in variant.methods { members.PushBack(method); }
+        },
+        ASTDeclarationKind::Extend => {
+            let _extend = declaration as &ASTExtendDeclaration;
+            for alias in _extend.aliases { members.PushBack(alias); }
+            for constant in _extend.constants { members.PushBack(constant); }
+            for method in _extend.methods { members.PushBack(method); }
+        },
+        ASTDeclarationKind::Protocol => {
+            let _protocol = declaration as &ASTProtocolDeclaration;
+            for associated in _protocol.associated { members.PushBack(associated); }
+            for method in _protocol.methods { members.PushBack(method); }
+        },
+        ASTDeclarationKind::Extern => { for nested in (declaration as &ASTExternDeclaration).declarations { members.PushBack(nested); } },
+        _ => {}
+    }
+
+    members.SortBy(|left, right| left.extent.start < right.extent.start);
+    members
+}
+
+pub fn NameOf(declaration: &ASTDeclaration) -> String {
+    match declaration.kind {
+        ASTDeclarationKind::Parameter => (declaration as &ASTParameterDeclaration).name.Copy(),
+        ASTDeclarationKind::Function => (declaration as &ASTFunctionDeclaration).name.Copy(),
+        ASTDeclarationKind::Field => (declaration as &ASTFieldDeclaration).name.Copy(),
+        ASTDeclarationKind::Class => (declaration as &ASTClassDeclaration).name.Copy(),
+        ASTDeclarationKind::Structure => (declaration as &ASTStructureDeclaration).name.Copy(),
+        ASTDeclarationKind::EnumerationMember => (declaration as &ASTEnumerationMember).name.Copy(),
+        ASTDeclarationKind::Enumeration => (declaration as &ASTEnumerationDeclaration).name.Copy(),
+        ASTDeclarationKind::VariantMember => (declaration as &ASTVariantMember).name.Copy(),
+        ASTDeclarationKind::Variant => (declaration as &ASTVariantDeclaration).name.Copy(),
+        ASTDeclarationKind::Constant => (declaration as &ASTConstantDeclaration).name.Copy(),
+        ASTDeclarationKind::Static => (declaration as &ASTStaticDeclaration).name.Copy(),
+        ASTDeclarationKind::Protocol => (declaration as &ASTProtocolDeclaration).name.Copy(),
+        ASTDeclarationKind::Type => (declaration as &ASTTypeDeclaration).name.Copy(),
+        ASTDeclarationKind::Extend => (declaration as &ASTExtendDeclaration)._type.ToString(),
+        ASTDeclarationKind::Extern => (declaration as &ASTExternDeclaration).linkage.Copy(),
+        _ => String()
+    }
+}
+
+pub fn IsPublic(declaration: &ASTDeclaration) -> bool {
+    match declaration.kind {
+        ASTDeclarationKind::Function => declaration.exported || (declaration as &ASTFunctionDeclaration).public,
+        ASTDeclarationKind::Field => (declaration as &ASTFieldDeclaration).public,
+        _ => declaration.exported
+    }
+}
+
+pub fn IsTypeDeclaration(declaration: &ASTDeclaration) -> bool {
+    match declaration.kind {
+        ASTDeclarationKind::Class | ASTDeclarationKind::Structure | ASTDeclarationKind::Enumeration | ASTDeclarationKind::Variant | ASTDeclarationKind::Protocol | ASTDeclarationKind::Type => true,
+        _ => false
+    }
+}
+
+pub fn IsLibraryName(module: &String) -> bool {
+    module.StartsWith("std::") || module.StartsWith("vendor::")
+}
+
+pub fn ShowsInstance(node: &ASTNode, library: bool) -> bool {
+    if node.kind != ASTNodeKind::Declaration { return false; }
+    let declaration = node as &ASTDeclaration;
+    if declaration.kind == ASTDeclarationKind::Function && !(declaration as &ASTFunctionDeclaration).pack_name.Empty() { return true; }
+    library && (declaration.kind == ASTDeclarationKind::Protocol || !declaration.type_spans.Empty())
+}
+
+pub fn IsNameByte(byte: u8) -> bool {
+    byte.IsAsciiAlphanumeric() || byte == b'_' || !byte.IsAscii()
+}
+
+pub fn SkipSpaces(file: &SourceFile, mut offset: usize) -> usize {
+    while offset < file.text.Length() && (file.text[offset] == b' ' || file.text[offset] == b'\t' || file.text[offset] == b'\r' || file.text[offset] == b'\n') { offset += 1; }
+    offset
+}
+
+pub fn SpaceBefore(file: &SourceFile, mut offset: usize) -> usize {
+    while offset > 0 && (file.text[offset - 1] == b' ' || file.text[offset - 1] == b'\t' || file.text[offset - 1] == b'\r' || file.text[offset - 1] == b'\n') { offset -= 1; }
+    offset
+}
+
+pub fn IndentationAt(file: &SourceFile, offset: u32) -> String {
+    let start = file.LineStart(file.Line(offset)) as usize;
+    let mut end = start;
+    while end < file.text.Length() && (file.text[end] == b' ' || file.text[end] == b'\t') { end += 1; }
+    file.Cut(start, end - start)
+}
+
+class BindingFinder: Walker {
+    span: SourceSpan,
+    pub found: Option<&ASTIdentifierPattern> = None,
+    pub parameter: Option<&ASTParameterDeclaration> = None;
+
+    BindingFinder(&mut this, span: SourceSpan): Walker() {
+        this.span = span;
+    }
+
+    pub override fn Enter(&mut this, node: &ASTNode) -> bool {
+        if this.found.IsSome() || this.parameter.IsSome() { return false; }
+
+        match node.kind {
+            ASTNodeKind::Declaration => {
+                let declaration = node as &ASTDeclaration;
+
+                if declaration.kind == ASTDeclarationKind::Parameter {
+                    if declaration.name_span.start == this.span.start && (declaration as &ASTParameterDeclaration).pattern.IsNone() { this.parameter = Some(declaration as &ASTParameterDeclaration); }
+                    return true;
+                }
+
+                declaration.extent.file == this.span.file && Holds(declaration.extent, this.span.start)
+            },
+            ASTNodeKind::Pattern => {
+                if (node as &ASTPattern).kind == ASTPatternKind::Identifier && node.span.end == this.span.end { this.found = Some(node as &ASTIdentifierPattern); }
+                Encloses(node.span, this.span)
+            },
+            ASTNodeKind::Type | ASTNodeKind::Path => false,
+            _ => Encloses(node.span, this.span)
+        }
+    }
+}
+
+pub fn FindBinding(unit: &Unit, span: SourceSpan) -> (Option<&ASTIdentifierPattern>, Option<&ASTParameterDeclaration>) {
+    let mut finder = BindingFinder(span);
+    finder.Unit(unit, span.file);
+    (finder.found, finder.parameter)
+}
+
+class NodeCollector: Walker {
+    file: u32,
+    offset: u32,
+    pub nodes = Vector<&ASTNode>();
+
+    NodeCollector(&mut this, file: u32, offset: u32): Walker() {
+        (this.file, this.offset) = (file, offset);
+    }
+
+    pub override fn Enter(&mut this, node: &ASTNode) -> bool {
+        let span = if node.kind == ASTNodeKind::Declaration { (node as &ASTDeclaration).extent } else { node.span };
+        let parameter = node.kind == ASTNodeKind::Declaration && (node as &ASTDeclaration).kind == ASTDeclarationKind::Parameter;
+        if (span.file != this.file || !Holds(span, this.offset)) && !(parameter && Holds(node.span, this.offset)) { return false; }
+        this.nodes.PushBack(node);
+        true
+    }
+}
+
+pub fn NodesAt(unit: &Unit, file: u32, offset: u32) -> Vector<&ASTNode> {
+    let mut collector = NodeCollector(file, offset);
+    collector.Unit(unit, file);
+    collector.nodes.Copy()
+}
+
+pub fn NameSpanOf(expression: &ASTExpression) -> Option<SourceSpan> {
+    match expression.kind {
+        ASTExpressionKind::Path => {
+            let path = (expression as &ASTPathExpression).path;
+            if path.IsUnfinished() { None } else { Some(path.segments.Back().Unwrap().span) }
+        },
+        ASTExpressionKind::MemberAccess => Some((expression as &ASTMemberAccessExpression).member_span),
+        ASTExpressionKind::Call => NameSpanOf((expression as &ASTCallExpression).expression),
+        _ => None
+    }
+}

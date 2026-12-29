@@ -1,0 +1,168 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::file::{EntryKind, FileExists, ListFolder};
+use std::map::Map;
+use std::path::Path;
+use std::set::Set;
+use server::Items::*;
+use src::AST::*;
+use src::Unit::Unit;
+
+const MAX_FOLDER_DEPTH: u32 = 4;
+
+pub class ModuleFile {
+    pub path: String,
+    pub name: String;
+
+    ModuleFile(&mut this, path: String, name: String) {
+        (this.path, this.name) = (path, name);
+    }
+}
+
+pub class Catalog {
+    pub modules = Map<String, Vector<Unique<Item>>>(),
+    files = Map<String, ModuleFile>(),
+    pub waiting = Vector<ModuleFile>(),
+    pub roots = Set<String>();
+
+    Catalog(&mut this) {}
+
+    pub fn Clear(&mut this) {
+        this.modules.Clear();
+        this.waiting.Clear();
+        this.files.Clear();
+        this.roots.Clear();
+    }
+
+    pub fn Forget(&mut this, key: &String) {
+        if this.modules.Remove(key).IsNone() { return; }
+        let Some(file) = this.files.Get(key) else { return; };
+        this.waiting.PushBack(ModuleFile(file.path.Copy(), file.name.Copy()));
+    }
+
+    pub fn IsReady(&this) -> bool {
+        !this.roots.Empty() && this.waiting.Empty()
+    }
+
+    pub fn List(&mut this, folder: &Path, name: &String, depth: u32) {
+        for file in ModulesIn(folder) {
+            let nested = folder.Join(&file.name);
+            let module = name + "::" + ModuleName(&file.name);
+            if !file.path.Empty() { this.waiting.PushBack(ModuleFile(file.path.Copy(), module.Copy())); }
+            if depth < MAX_FOLDER_DEPTH { this.List(&nested, &module, depth + 1); }
+        }
+    }
+
+    pub fn Add(&mut this, key: String, path: &String, module: &String, unit: &Unit) {
+        let mut items = ExportedItems(unit);
+        for item in items { item.module = module.Copy(); }
+        this.files[key.Copy()] = ModuleFile(path.Copy(), module.Copy());
+        this.modules[key] = items;
+    }
+}
+
+pub fn ModuleName(name: &String) -> String {
+    name.Replace("-", "_")
+}
+
+pub fn ModulesIn(folder: &Path) -> Vector<ModuleFile> {
+    let mut result = Vector<ModuleFile>();
+    let entries = match ListFolder(folder.Text()) {
+        Ok(entries) => entries,
+        Err(_) => { return result; }
+    };
+
+    for entry in entries {
+        let path = folder.Join(&entry.name);
+
+        if entry.kind == EntryKind::Folder {
+            if !IsName(ModuleName(&entry.name)) { continue; }
+            let inner = path.Join("Entry.zir");
+            result.PushBack(ModuleFile(if FileExists(inner.Text()) { inner.ToString() } else { String() }, entry.name.Copy()));
+        } else if entry.name.EndsWith(".zir") && entry.name != "Entry.zir" {
+            let name = Path(&entry.name).Stem();
+            if IsName(ModuleName(&name)) { result.PushBack(ModuleFile(path.ToString(), name)); }
+        }
+    }
+
+    result
+}
+
+fn AddExports(declaration: &ASTDeclaration, exported: bool, items: &mut Vector<Unique<Item>>) {
+    if declaration.kind == ASTDeclarationKind::Extern {
+        for nested in (declaration as &ASTExternDeclaration).declarations { AddExports(nested, exported || nested.exported, items); }
+        return;
+    }
+
+    if !exported { return; }
+
+    let mut item = match declaration.kind {
+        ASTDeclarationKind::Function => SyntaxFunctionItem(declaration as &ASTFunctionDeclaration, &(declaration as &ASTFunctionDeclaration).name, false),
+        ASTDeclarationKind::Class => GenericItem(declaration, &(declaration as &ASTClassDeclaration).name, &(declaration as &ASTClassDeclaration).types),
+        ASTDeclarationKind::Structure => GenericItem(declaration, &(declaration as &ASTStructureDeclaration).name, &(declaration as &ASTStructureDeclaration).types),
+        ASTDeclarationKind::Variant => GenericItem(declaration, &(declaration as &ASTVariantDeclaration).name, &(declaration as &ASTVariantDeclaration).types),
+        ASTDeclarationKind::Type => GenericItem(declaration, &(declaration as &ASTTypeDeclaration).name, &(declaration as &ASTTypeDeclaration).types),
+        ASTDeclarationKind::Enumeration => GenericItem(declaration, &(declaration as &ASTEnumerationDeclaration).name, &Vector<String>()),
+        ASTDeclarationKind::Protocol => GenericItem(declaration, &(declaration as &ASTProtocolDeclaration).name, &Vector<String>()),
+        ASTDeclarationKind::Constant => Unique<Item>(&(declaration as &ASTConstantDeclaration).name, KIND_CONSTANT, (declaration as &ASTConstantDeclaration)._type.ToString()),
+        ASTDeclarationKind::Static => Unique<Item>(&(declaration as &ASTStaticDeclaration).name, KIND_VARIABLE, (declaration as &ASTStaticDeclaration)._type.ToString()),
+        _ => { return; }
+    };
+
+    item.deprecated = declaration.deprecated.IsSome();
+
+    for other in items {
+        if other.label != item.label { continue; }
+        other.overloads += 1;
+        return;
+    }
+
+    items.PushBack(item);
+}
+
+fn GenericItem(declaration: &ASTDeclaration, name: &String, types: &Vector<String>) -> Unique<Item> {
+    let mut item = Unique<Item>(name, SyntaxKind(declaration.kind));
+    if !types.Empty() { item.generics = "<" + types.Join(", ") + ">"; }
+    item.documentation = CommentOf(declaration.name_span);
+    item
+}
+
+pub fn ExportedItems(unit: &Unit) -> Vector<Unique<Item>> {
+    let mut items = Vector<Unique<Item>>();
+    for declaration in unit.declarations { AddExports(declaration, declaration.exported, &mut items); }
+
+    for _use in unit.uses {
+        if !_use.exported { continue; }
+        for item in _use.items { if !item.glob && !item.broken && !items.Iter().Any(|other| other.label == item.alias) { items.PushBack(Unique<Item>(&item.alias, KIND_CLASS)); } }
+    }
+
+    items
+}
+
+pub fn EnumerationMembers(unit: &Unit, name: &String) -> Vector<Unique<Item>> {
+    let mut items = Vector<Unique<Item>>();
+
+    for declaration in unit.declarations {
+        if declaration.kind == ASTDeclarationKind::Enumeration && (declaration as &ASTEnumerationDeclaration).name == name {
+            for member in (declaration as &ASTEnumerationDeclaration).members { items.PushBack(Unique<Item>(&member.name, KIND_MEMBER, name.Copy())); }
+        } else if declaration.kind == ASTDeclarationKind::Variant && (declaration as &ASTVariantDeclaration).name == name {
+            for member in (declaration as &ASTVariantDeclaration).members { items.PushBack(SyntaxMemberItem(member, &member.name, name)); }
+        }
+    }
+
+    items
+}

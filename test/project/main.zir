@@ -1,0 +1,16 @@
+use lib::Help::Twice;
+use lib::Shapes::Square;
+use std::io::WriteLine;
+
+fn Area(square: &Square, scale: i32) -> i32 {
+    square.Width() * scale
+}
+
+fn Main(_args: Vector<String>) -> i32 {
+    let square = Square(4);
+    let mut total = Area(&square, 2);
+    let add = |value: i32| value + 1;
+    total += Twice(add(1));
+    WriteLine(square.Name());
+    total
+}

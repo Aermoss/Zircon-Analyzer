@@ -1,0 +1,784 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::env::ExecutablePath;
+use std::file::{AbsolutePath, File, PathExists};
+use std::io::WriteErrorLine;
+use std::json::Json;
+use std::map::Map;
+use std::path::Path;
+use std::proc::Exit;
+use std::ptr::{SameObject, Shared};
+use std::set::Set;
+use std::thrd::Thread;
+use server::Actions::CodeActions;
+use server::Analyzer::{Project, Root};
+use server::Completion::Complete;
+use server::Hints::{HintSettings, InlayHints};
+use server::Items::Client;
+use server::Navigation::{Definition, Highlights, Implementations, References, TypeDefinition};
+use server::Outline::{DocumentSymbols, FoldingRanges, SelectionRanges};
+use server::Presentation::Hover;
+use server::Protocol::{Addresses, Answer, Field, IntegerField, MessageQueue, MessageReader, Notify, Object, PathOf, Put, Refuse, Reply, Text, TextField, UriOf};
+use server::Rename::{PrepareRename, Rename};
+use server::Signature::SignatureHelp;
+use server::Symbols::WorkspaceSymbols;
+use server::Tokens::SemanticTokens;
+use server::View::View;
+use src::Logger::Logger;
+use src::Source::{PathKey, Sources};
+
+const ANALYSIS_STACK_SIZE: usize = 512 * 1024 * 1024;
+const SETTLE_TIME: u32 = 100;
+const PARSE_ERROR: i32 = -32700;
+const INVALID_REQUEST: i32 = -32600;
+const METHOD_NOT_FOUND: i32 = -32601;
+const NOT_INITIALIZED: i32 = -32002;
+const REQUEST_CANCELLED: i32 = -32800;
+const CONTENT_MODIFIED: i32 = -32801;
+const REQUEST_FAILED: i32 = -32803;
+const FEATURES: &str = "hover definition typeDefinition implementation documentHighlight references inlayHint documentSymbol workspaceSymbol foldingRange selectionRange";
+const TOKEN_TYPES: &str = "namespace type class struct enum interface typeParameter parameter variable property enumMember function method builtinType";
+const TOKEN_MODIFIERS: &str = "declaration readonly static deprecated defaultLibrary mutable unsafe";
+
+class Document {
+    pub uri: String,
+    pub version: i64,
+    pub published: Option<i64> = None,
+    pub folder = String(),
+    pub root: Root;
+
+    Document(&mut this, uri: &String, path: &String, version: i64) {
+        (this.uri, this.version, this.root) = (uri.Copy(), version, Root(path));
+    }
+}
+
+class Publication {
+    pub uri: String,
+    pub text: String;
+
+    Publication(&mut this, uri: String) {
+        (this.uri, this.text) = (uri, "[]".ToString());
+    }
+}
+
+class Request {
+    pub id: Json,
+    pub method: String,
+    pub parameters: Json,
+    pub key = String();
+
+    Request(&mut this, id: &Json, method: &String, parameters: &Json) {
+        (this.id, this.method, this.parameters) = (id.Copy(), method.Copy(), parameters.Copy());
+
+        if let Some(uri) = TextField(parameters, "textDocument.uri") {
+            if let Some(path) = PathOf(uri) { this.key = PathKey(Path(&path)); }
+        }
+    }
+
+    pub fn IsSearch(&this) -> bool {
+        this.method == "textDocument/references" || this.method == "textDocument/rename" || this.method == "textDocument/implementation"
+    }
+}
+
+class Configuration {
+    pub folder = String(),
+    pub given = String(),
+    pub key: String,
+    pub arguments = Vector<String>();
+
+    Configuration(&mut this, options: &Json) {
+        if let Some(folder) = TextField(options, "folder") {
+            this.given = folder.Copy();
+            if !folder.Empty() { this.folder = AbsolutePath(folder).UnwrapOr(Path(folder)).Normalize().ToString(); }
+        }
+
+        this.key = PathKey(Path(&this.folder));
+        let Some(arguments) = options.Get("arguments") else { return; };
+        let Some(arguments) = arguments.AsArray() else { return; };
+
+        for argument in arguments {
+            if let Some(text) = argument.AsText() { this.arguments.PushBack(text.Copy()); }
+        }
+    }
+
+    pub fn Holds(&this, key: &String) -> bool {
+        if this.key.Empty() || !key.StartsWith(&this.key) { return false; }
+        IsSeparator(this.key[this.key.Length() - 1]) || (key.Length() > this.key.Length() && IsSeparator(key[this.key.Length()]))
+    }
+}
+
+class Server {
+    queue: &mut MessageQueue,
+    texts = Unique<Map<String, String>>(),
+    documents = Map<String, Unique<Document>>(),
+    projects = Map<String, Unique<Project>>(),
+    configurations = Vector<Unique<Configuration>>(),
+    published = Map<String, Publication>(),
+    requests = Vector<Unique<Request>>(),
+    hints = HintSettings(),
+    client = Client(),
+    include: String,
+    edited = String(),
+    settling = false,
+    warming = false,
+    busy = false,
+    initialized = false;
+
+    Server(&mut this, queue: &mut MessageQueue) {
+        (this.queue, this.include) = (queue, ExecutablePath().Unwrap().Parent().Parent().Join("include").ToString());
+    }
+
+    pub fn Run(&mut this) {
+        loop {
+            let timeout: Option<u32> = if !this.HasWork() && this.requests.Empty() { if this.warming { Some(0) } else { None } } else if this.settling && this.requests.Empty() { Some(SETTLE_TIME) } else { Some(0) };
+            let messages = this.queue.Take(timeout);
+            if messages.Empty() { this.settling = false; }
+            if messages.Empty() && this.requests.Empty() && !this.HasWork() { this.warming = this.Warm(); }
+            for message in messages { this.Handle(message); }
+            if this.HasWork() { this.warming = true; }
+            this.Report();
+            this.Serve();
+            if !this.settling || !this.requests.Empty() { this.Analyze(); }
+            this.Report();
+        }
+    }
+
+    fn Warm(&mut this) -> bool {
+        for (_, project) in this.projects { if project.Warm() { return true; } }
+        false
+    }
+
+    fn IsPending(&this) -> bool {
+        for (_, document) in this.documents {
+            if document.root.dirty { return true; }
+        }
+
+        false
+    }
+
+    fn HasWork(&this) -> bool {
+        for (_, document) in this.documents {
+            if document.root.dirty || document.root.NeedsIndex() { return true; }
+        }
+
+        false
+    }
+
+    fn Report(&mut this) {
+        let busy = this.HasWork();
+        if !this.initialized || busy == this.busy { return; }
+        this.busy = busy;
+        Notify("$/zircon/status", Object("busy", Json::Bool(busy)));
+    }
+
+    fn Handle(&mut this, message: &Json) {
+        let Some(method) = TextField(message, "method") else { return; };
+
+        if let Some(id) = message.Get("id") {
+            this.Answer(id, method, message);
+            return;
+        }
+
+        match method {
+            "textDocument/didOpen" => { this.Open(message); },
+            "textDocument/didChange" => { this.Change(message); },
+            "textDocument/didClose" => { this.Close(message); },
+            "workspace/didChangeWatchedFiles" => { this.ChangeFiles(message); },
+            "$/cancelRequest" => { if let Some(id) = Field(message, "params.id") { this.Cancel(id); } },
+            "workspace/didChangeConfiguration" => { if let Some(settings) = Field(message, "params.settings") { this.Configure(settings); } },
+            _ => {}
+        }
+    }
+
+    fn Answer(&mut this, id: &Json, method: &String, message: &Json) {
+        match method {
+            "initialize" => {
+                if let Some(options) = Field(message, "params.initializationOptions") { this.Configure(options); }
+                this.client.Read(message);
+                this.initialized = true;
+                let mut result = Object("capabilities", Capabilities());
+                Put(&mut result, "serverInfo", Object("name", Text("zircon-analyzer")));
+                Reply(id, result);
+            },
+            "shutdown" => { Reply(id, Json::Null); },
+            _ if !this.initialized => { Refuse(id, NOT_INITIALIZED, "The server is not initialized."); },
+            "workspace/symbol" | "textDocument/hover" | "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/implementation" | "textDocument/documentHighlight" | "textDocument/references" |
+            "textDocument/prepareRename" | "textDocument/rename" | "textDocument/completion" | "textDocument/signatureHelp" | "textDocument/inlayHint" | "textDocument/semanticTokens/full" |
+            "textDocument/documentSymbol" | "textDocument/foldingRange" | "textDocument/selectionRange" | "textDocument/codeAction" => { this.requests.PushBack(Unique<Request>(id, method, Field(message, "params").UnwrapOr(&Json::Null))); },
+            _ => { Refuse(id, METHOD_NOT_FOUND, "Unknown method '" + method + "'."); }
+        }
+    }
+
+    fn Cancel(&mut this, id: &Json) {
+        let text = id.ToString();
+
+        for i in 0..this.requests.Length() {
+            if this.requests[i].id.ToString() != text { continue; }
+            Refuse(&this.requests[i].id, REQUEST_CANCELLED, "The request was cancelled.");
+            this.requests.RemoveAt(i);
+            return;
+        }
+    }
+
+    fn DropRequests(&mut this, key: &String) {
+        let mut i: usize = 0;
+
+        while i < this.requests.Length() {
+            if this.requests[i].key != key {
+                i += 1;
+                continue;
+            }
+
+            Refuse(&this.requests[i].id, CONTENT_MODIFIED, "The document changed.");
+            this.requests.RemoveAt(i);
+        }
+    }
+
+    fn ViewOf(&mut this, key: &String) -> Option<View> {
+        let document = this.documents.Get(key)?;
+        if document.root.dirty { return None; }
+        let project = this.ProjectOf(&mut **document);
+        if document.root.index.IsSome() { return if document.root.Reads(key) { Some(View(project, &document.root, key)) } else { None }; }
+
+        for (_, other) in this.documents {
+            if other.root.dirty || other.folder != document.folder || other.root.index.IsNone() || !other.root.Reads(key) { continue; }
+            return Some(View(project, &other.root, key));
+        }
+
+        None
+    }
+
+    fn AddRoots(&this, view: &mut View, folder: &String) {
+        for (_, other) in this.documents {
+            if other.root.dirty || other.folder != folder || other.root.index.IsNone() || SameObject(&other.root, view.root) { continue; }
+            view.roots.PushBack(&other.root);
+        }
+    }
+
+    fn IsUnsettled(&mut this, folder: &String) -> bool {
+        for (_, document) in this.documents {
+            this.ProjectOf(&mut **document);
+            if document.folder == folder && (document.root.dirty || document.root.NeedsIndex()) { return true; }
+        }
+
+        false
+    }
+
+    fn Settle(&mut this) {
+        for (folder, project) in this.projects {
+            if !project.IsExploring() { continue; }
+            let mut used = Set<String>();
+
+            for (key, document) in this.documents {
+                if &document.folder != folder { continue; }
+                used.Insert(key.Copy());
+                for (file, _) in document.root.files { used.Insert(file.Copy()); }
+            }
+
+            project.Settle(&used);
+        }
+    }
+
+    fn Serve(&mut this) {
+        this.ServeRequests(false);
+        this.ServeRequests(true);
+        if this.requests.Empty() { this.Settle(); }
+    }
+
+    fn ServeRequests(&mut this, searches: bool) {
+        let mut i: usize = 0;
+
+        while i < this.requests.Length() {
+            if this.requests[i].IsSearch() != searches {
+                i += 1;
+                continue;
+            }
+
+            match this.Respond(&*this.requests[i]) {
+                Answer::Later => {
+                    i += 1;
+                    continue;
+                },
+                Answer::Value(result) => { Reply(&this.requests[i].id, result); },
+                Answer::Failure(reason) => { Refuse(&this.requests[i].id, REQUEST_FAILED, &reason); }
+            }
+
+            this.requests.RemoveAt(i);
+        }
+    }
+
+    fn Respond(&mut this, request: &Request) -> Answer {
+        let parameters = &request.parameters;
+        let interrupt = &this.queue.interrupt;
+
+        if request.method == "workspace/symbol" {
+            let mut projects = Vector<&mut Project>();
+            for (_, project) in this.projects { projects.PushBack(&mut **project); }
+            return WorkspaceSymbols(&projects, TextField(parameters, "query").UnwrapOr(&String()), interrupt);
+        }
+
+        let Some(document) = this.documents.Get(&request.key) else { return Answer::Value(Json::Null); };
+        let project = this.ProjectOf(&mut **document);
+
+        match request.method {
+            "textDocument/completion" => { return Complete(project, &document.root.path, parameters, &this.client, interrupt); },
+            "textDocument/signatureHelp" => { return SignatureHelp(project, &document.root.path, parameters, interrupt); },
+            "textDocument/documentSymbol" | "textDocument/foldingRange" | "textDocument/selectionRange" => { return Answer::Value(Server::Outline(project, &document.root.path, request)); },
+            _ => {}
+        }
+
+        if request.IsSearch() && this.IsUnsettled(&document.folder) { return Answer::Later; }
+        let Some(mut view) = this.ViewOf(&request.key) else { return if this.HasWork() { Answer::Later } else { Answer::Value(Json::Null) }; };
+
+        this.AddRoots(&mut view, &document.folder);
+        view.waiting = Some(&this.queue.waiting);
+
+        match request.method {
+            "textDocument/implementation" => Implementations(&view, parameters, interrupt),
+            "textDocument/references" => References(&view, parameters, interrupt),
+            "textDocument/rename" => Rename(&view, parameters, interrupt),
+            "textDocument/prepareRename" => PrepareRename(&view, parameters),
+            "textDocument/inlayHint" => Answer::Value(InlayHints(&view, &this.hints, parameters)),
+            _ => Answer::Value(Server::Present(&view, request))
+        }
+    }
+
+    fn Outline(project: &mut Project, path: &String, request: &Request) -> Json {
+        let Some(unit) = project.Open(path) else { return Json::Null; };
+        if unit.files.Empty() { return Json::Null; }
+        let file = Sources().File(unit.files[0]).Unwrap();
+
+        match request.method {
+            "textDocument/documentSymbol" => DocumentSymbols(unit, file),
+            "textDocument/foldingRange" => FoldingRanges(unit, file),
+            _ => SelectionRanges(unit, file, &request.parameters)
+        }
+    }
+
+    fn Present(view: &View, request: &Request) -> Json {
+        let parameters = &request.parameters;
+
+        match request.method {
+            "textDocument/hover" => Hover(view, parameters),
+            "textDocument/definition" => Definition(view, parameters),
+            "textDocument/typeDefinition" => TypeDefinition(view, parameters),
+            "textDocument/documentHighlight" => Highlights(view, parameters),
+            "textDocument/semanticTokens/full" => SemanticTokens(view),
+            "textDocument/codeAction" => CodeActions(view, parameters),
+            _ => Json::Null
+        }
+    }
+
+    fn Configure(&mut this, options: &Json) {
+        if let Some(include) = TextField(options, "include") { this.include = include.Copy(); }
+        this.hints.Read(options);
+        this.configurations.Clear();
+
+        if let Some(projects) = options.Get("projects") {
+            if let Some(projects) = projects.AsArray() {
+                for project in projects { this.configurations.PushBack(Unique<Configuration>(project)); }
+            }
+        }
+
+        let mut folders = Vector<(String, String)>();
+        for configuration in this.configurations { folders.PushBack((configuration.folder.Copy(), configuration.given.Copy())); }
+        Addresses().SetFolders(&folders);
+        this.projects.Clear();
+
+        for (_, document) in this.documents {
+            document.folder = String();
+            document.root.dirty = true;
+            document.root.Clear();
+        }
+    }
+
+    fn FolderOf(&this, document: &Document) -> (String, Option<&Configuration>) {
+        let mut chosen: Option<&Configuration> = None;
+        let mut general: Option<&Configuration> = None;
+
+        for configuration in this.configurations {
+            if configuration.key.Empty() { general = Some(&**configuration); }
+            if !configuration.Holds(&document.root.key) { continue; }
+            if chosen.IsNone() || chosen.Unwrap().key.Length() < configuration.key.Length() { chosen = Some(&**configuration); }
+        }
+
+        if let Some(configuration) = chosen { return (configuration.folder.Copy(), chosen); }
+        let parent = Path(&document.root.path).Parent();
+        let mut folder = parent.Copy();
+
+        loop {
+            if PathExists(folder.Join(".git")) { return (folder.ToString(), general); }
+            let next = folder.Parent();
+            if next.Empty() || next.Text().Length() >= folder.Text().Length() { return (parent.ToString(), general); }
+            folder = next;
+        }
+    }
+
+    fn ProjectOf(&mut this, document: &mut Document) -> &mut Project {
+        if !document.folder.Empty() { return &mut *this.projects[&document.folder]; }
+        let (folder, configuration) = this.FolderOf(document);
+        let mut arguments = Vector<String>();
+        if let Some(configuration) = configuration { arguments = configuration.arguments.Copy(); }
+        document.folder = PathKey(Path(&folder));
+
+        if !this.projects.Contains(&document.folder) {
+            let mut project = Unique<Project>(&*this.texts, &folder, &this.include, &arguments);
+            for other in this.configurations { project.Exclude(&other.key); }
+            this.projects[document.folder.Copy()] = project;
+        }
+
+        &mut *this.projects[&document.folder]
+    }
+
+    fn Update(&mut this, key: &String, text: Option<String>) {
+        let mut changed = false;
+
+        for (_, project) in this.projects {
+            if let Some(current) = text.AsRef() {
+                if project.Holds(key, current) { continue; }
+            }
+
+            project.Remove(key);
+            changed = true;
+        }
+
+        if !changed { return; }
+        this.warming = true;
+        this.Invalidate(key);
+    }
+
+    fn Invalidate(&mut this, key: &String) {
+        for (_, document) in this.documents {
+            if document.root.covered || document.root.key == key || document.root.DependsOn(key) { document.root.dirty = true; }
+        }
+    }
+
+    fn Open(&mut this, message: &Json) {
+        let (Some(uri), Some(text)) = (TextField(message, "params.textDocument.uri"), TextField(message, "params.textDocument.text")) else { return; };
+        let Some(path) = PathOf(uri) else { return; };
+        let document = Unique<Document>(uri, &path, IntegerField(message, "params.textDocument.version").UnwrapOr(0));
+        let key = document.root.key.Copy();
+        this.texts[key.Copy()] = text.Copy();
+        this.documents[key.Copy()] = document;
+        Addresses().Open(&key, uri);
+        this.Update(&key, Some(text.Copy()));
+    }
+
+    fn Change(&mut this, message: &Json) {
+        let (Some(uri), Some(changes)) = (TextField(message, "params.textDocument.uri"), Field(message, "params.contentChanges")) else { return; };
+        let Some(path) = PathOf(uri) else { return; };
+        let key = PathKey(Path(&path));
+        let Some(document) = this.documents.Get(&key) else { return; };
+        let Some(changes) = changes.AsArray() else { return; };
+        document.version = IntegerField(message, "params.textDocument.version").UnwrapOr(document.version + 1);
+        let mut text = this.texts[&key].Copy();
+        for change in changes { text = Applied(&text, change); }
+        this.texts[key.Copy()] = text.Copy();
+        this.edited = key.Copy();
+        this.settling = true;
+        document.root.dirty = true;
+        this.DropRequests(&key);
+        this.Update(&key, Some(text));
+    }
+
+    fn Close(&mut this, message: &Json) {
+        let Some(uri) = TextField(message, "params.textDocument.uri") else { return; };
+        let Some(path) = PathOf(uri) else { return; };
+        let key = PathKey(Path(&path));
+        if this.documents.Remove(&key).IsNone() { return; }
+        Addresses().Close(&key);
+        this.DropRequests(&key);
+        this.texts.Remove(&key);
+
+        for (_, document) in this.documents {
+            if document.root.covered { document.root.dirty = true; }
+        }
+
+        this.Update(&key, ReadFile(&path));
+        this.Publish();
+    }
+
+    fn ChangeFiles(&mut this, message: &Json) {
+        let Some(changes) = Field(message, "params.changes") else { return; };
+        let Some(changes) = changes.AsArray() else { return; };
+        let mut moved = false;
+
+        for change in changes {
+            moved |= IntegerField(change, "type").UnwrapOr(2) != 2;
+            let Some(uri) = TextField(change, "uri") else { continue; };
+            let Some(path) = PathOf(uri) else { continue; };
+            let key = PathKey(Path(&path));
+            if !this.texts.Contains(&key) { this.Update(&key, ReadFile(&path)); }
+        }
+
+        if !moved { return; }
+        for (_, project) in this.projects { project.ForgetPaths(); }
+        for (_, document) in this.documents { document.root.dirty = true; }
+    }
+
+    fn IsCovered(&this, document: &Document) -> bool {
+        for (_, other) in this.documents {
+            if other.root.key == document.root.key || other.folder != document.folder { continue; }
+            if other.root.Includes(&document.root.key) { return true; }
+            if document.root.key == this.edited { continue; }
+            if !other.root.dirty && other.root.clean && other.root.Covers(&document.root.key) { return true; }
+        }
+
+        false
+    }
+
+    fn Next(&this) -> Option<&mut Document> {
+        let mut next: Option<&mut Document> = None;
+
+        for request in this.requests {
+            let Some(document) = this.documents.Get(&request.key) else { continue; };
+            if document.root.dirty || document.root.NeedsIndex() { return Some(&mut **document); }
+        }
+
+        for (key, document) in this.documents {
+            if !document.root.dirty { continue; }
+            if key == &this.edited { return Some(&mut **document); }
+            if next.IsNone() || next.Unwrap().root.size < document.root.size { next = Some(&mut **document); }
+        }
+
+        if next.IsSome() { return next; }
+
+        for (_, document) in this.documents {
+            if document.root.NeedsIndex() { return Some(&mut **document); }
+        }
+
+        None
+    }
+
+    fn Analyze(&mut this) {
+        let Some(document) = this.Next() else { return; };
+        let project = this.ProjectOf(document);
+
+        if !document.root.dirty {
+            project.Recover(&mut document.root, &this.queue.interrupt);
+            return;
+        }
+
+        if this.IsCovered(document) {
+            document.root.Cover();
+            if !this.IsPending() { this.Publish(); }
+            return;
+        }
+
+        let fragments = document.root.fragments.Copy();
+        if !project.Analyze(&mut document.root, &this.queue.interrupt) { return; }
+
+        for (key, other) in this.documents {
+            if document.root.Includes(key) {
+                other.root.Cover();
+            } else if other.root.covered && fragments.Contains(key) {
+                other.root.dirty = true;
+            }
+        }
+
+        this.Publish();
+    }
+
+    fn Publish(&mut this) {
+        let mut keys = Set<String>();
+        for (key, _) in this.published { keys.Insert(key.Copy()); }
+
+        for (key, document) in this.documents {
+            keys.Insert(key.Copy());
+
+            for (file, coverage) in document.root.files {
+                if !coverage.library { keys.Insert(file.Copy()); }
+            }
+        }
+
+        for key in keys { this.PublishFile(key); }
+    }
+
+    fn Move(&this, publication: &mut Publication, uri: &String) {
+        if publication.uri == uri { return; }
+
+        if publication.text != "[]" {
+            let mut parameters = Object("diagnostics", Json::Array(Vector<Json>()));
+            Put(&mut parameters, "uri", Text(&publication.uri));
+            Notify("textDocument/publishDiagnostics", parameters);
+        }
+
+        publication.uri = uri.Copy();
+    }
+
+    fn PublishFile(&mut this, key: &String) {
+        let mut texts = Set<String>();
+        let mut items = Vector<Json>();
+        let mut path = String();
+        let (mut current, mut stale) = (false, false);
+
+        for (_, document) in this.documents {
+            if !document.root.Covers(key) { continue; }
+
+            if document.root.dirty {
+                stale = true;
+                continue;
+            }
+
+            current = true;
+            let coverage = &document.root.files[key];
+            path = coverage.path.Copy();
+
+            for diagnostic in coverage.diagnostics {
+                let item = diagnostic.ToJson();
+                if texts.Insert(item.ToString()) { items.PushBack(item); }
+            }
+        }
+
+        let document = this.documents.Get(key);
+        if !current && (stale || (document.IsSome() && document.Unwrap().root.dirty)) { return; }
+        let text = Json::Array(items.Copy()).ToString();
+        if !this.published.Contains(key) { this.published[key.Copy()] = Publication(UriOf(&path)); }
+        let publication = &mut this.published[key];
+        let mut parameters = Object("diagnostics", Json::Array(items));
+
+        if let Some(document) = document {
+            if document.published == Some(document.version) && publication.text == text { return; }
+            document.published = Some(document.version);
+            this.Move(publication, &document.uri);
+            Put(&mut parameters, "version", Json::Number(document.version as f64));
+        } else if publication.text == text {
+            return;
+        }
+
+        Put(&mut parameters, "uri", Text(&publication.uri));
+        publication.text = text;
+        Notify("textDocument/publishDiagnostics", parameters);
+    }
+}
+
+fn Names(text: &str) -> Json {
+    let mut names = Vector<Json>();
+    for name in text.Split(' ') { names.PushBack(Text(name)); }
+    Json::Array(names)
+}
+
+fn Capabilities() -> Json {
+    let mut synchronization = Object("openClose", Json::Bool(true));
+    Put(&mut synchronization, "change", Json::Number(2.0));
+    let mut legend = Object("tokenTypes", Names(TOKEN_TYPES));
+    Put(&mut legend, "tokenModifiers", Names(TOKEN_MODIFIERS));
+    let mut tokens = Object("legend", legend);
+    Put(&mut tokens, "full", Json::Bool(true));
+    let mut result = Object("textDocumentSync", synchronization);
+    Put(&mut result, "semanticTokensProvider", tokens);
+    Put(&mut result, "completionProvider", Object("triggerCharacters", Names(". :")));
+    Put(&mut result, "signatureHelpProvider", Object("triggerCharacters", Names("( ,")));
+    Put(&mut result, "renameProvider", Object("prepareProvider", Json::Bool(true)));
+    Put(&mut result, "codeActionProvider", Object("codeActionKinds", Names("quickfix source.organizeImports")));
+    for feature in FEATURES.Split(' ') { Put(&mut result, &(feature + "Provider"), Json::Bool(true)); }
+    result
+}
+
+fn IsSeparator(byte: u8) -> bool {
+    byte == b'/' || byte == b'\\'
+}
+
+fn ReadFile(path: &String) -> Option<String> {
+    match File::ReadText(path) {
+        Ok(text) => Some(text),
+        Err(_) => None
+    }
+}
+
+fn OffsetOf(text: &String, position: &Json) -> usize {
+    let line = IntegerField(position, "line").UnwrapOr(0);
+    let character = IntegerField(position, "character").UnwrapOr(0);
+    let mut offset: usize = 0;
+
+    for _ in 0..line {
+        while offset < text.Length() && text[offset] != b'\n' { offset += 1; }
+        if offset == text.Length() { return offset; }
+        offset += 1;
+    }
+
+    let mut units: i64 = 0;
+
+    while offset < text.Length() && text[offset] != b'\n' {
+        if (text[offset] & 0xC0) != 0x80 {
+            if units >= character { break; }
+            units += if text[offset] >= 0xF0 { 2 } else { 1 };
+        }
+
+        offset += 1;
+    }
+
+    offset
+}
+
+fn Applied(text: &String, change: &Json) -> String {
+    let Some(inserted) = TextField(change, "text") else { return text.Copy(); };
+    let (Some(first), Some(last)) = (Field(change, "range.start"), Field(change, "range.end")) else { return inserted.Copy(); };
+    let start = OffsetOf(text, first);
+    let end = OffsetOf(text, last);
+    if end < start { return text.Copy(); }
+    text.SubString(0, start) + inserted + text.SubString(end)
+}
+
+fn IsUrgent(message: &Json) -> bool {
+    let Some(method) = TextField(message, "method") else { return false; };
+    method == "initialize" || method == "shutdown" || method == "textDocument/completion" || method == "textDocument/signatureHelp" || method.StartsWith("textDocument/did") || method.StartsWith("workspace/did")
+}
+
+fn Main(_args: Vector<String>) -> i32 {
+    let queue = Shared<MessageQueue>();
+    let messages = queue.Copy();
+
+    let analysis = Thread::Spawn(move || {
+        let _logger = Logger("zircon-analyzer".ToString());
+        Logger::Get().quiet = true;
+        Server(&mut **messages).Run();
+    }, ANALYSIS_STACK_SIZE);
+
+    if !analysis.Started() {
+        WriteErrorLine("Failed to start the analysis thread.");
+        return 1;
+    }
+
+    let mut reader = MessageReader();
+    let mut stopping = false;
+
+    while let Some(text) = reader.Next() {
+        let message = match Json::Parse(&text) {
+            Ok(message) => message,
+            Err(_) => {
+                Refuse(&Json::Null, PARSE_ERROR, "The message is not valid JSON.");
+                continue;
+            }
+        };
+
+        if !message.IsObject() {
+            Refuse(&Json::Null, INVALID_REQUEST, "The message is not an object.");
+            continue;
+        }
+
+        if let Some(method) = TextField(&message, "method") {
+            if method == "exit" { Exit(if stopping { 0 } else { 1 }); }
+            if method == "shutdown" { stopping = true; }
+        }
+
+        let urgent = IsUrgent(&message);
+        queue.Push(message, urgent);
+    }
+
+    Exit(1);
+}

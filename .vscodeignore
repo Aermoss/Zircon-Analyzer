@@ -1,8 +1,15 @@
+.github/**
 .vscode/**
 .vscode-test/**
 extension.ts
+server.ts
+features.ts
+server/**
+scripts/**
+test/**
+bin/*.pdb
 tsconfig.json
 **/*.map
-!out/**
+bin/.gitkeep
 .gitignore
 vsc-extension-quickstart.md

@@ -1,0 +1,386 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::set::Set;
+use server::Protocol::{Field, IntegerField, Object, Put, Text};
+use server::Syntax::{Encloses, IsNameByte, Joined, MembersOf, NameOf, NodesAt};
+use server::View::{RangeOf, TextOf};
+use src::AST::*;
+use src::Lexer::Lexer;
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Token::{Token, TokenType};
+use src::Unit::Unit;
+
+pub const SYMBOL_CLASS: u32 = 5;
+pub const SYMBOL_METHOD: u32 = 6;
+pub const SYMBOL_FIELD: u32 = 8;
+pub const SYMBOL_CONSTRUCTOR: u32 = 9;
+pub const SYMBOL_ENUMERATION: u32 = 10;
+pub const SYMBOL_PROTOCOL: u32 = 11;
+pub const SYMBOL_FUNCTION: u32 = 12;
+pub const SYMBOL_VARIABLE: u32 = 13;
+pub const SYMBOL_CONSTANT: u32 = 14;
+pub const SYMBOL_OBJECT: u32 = 19;
+pub const SYMBOL_MEMBER: u32 = 22;
+pub const SYMBOL_STRUCTURE: u32 = 23;
+pub const SYMBOL_OPERATOR: u32 = 25;
+pub const SYMBOL_TYPE_PARAMETER: u32 = 26;
+
+pub class SymbolNode {
+    pub name: String,
+    pub detail = String(),
+    pub container: String,
+    pub kind: u32,
+    pub group = false,
+    pub deprecated: bool,
+    pub exported: bool,
+    pub range: SourceSpan,
+    pub selection: SourceSpan,
+    pub children = Vector<Unique<SymbolNode>>();
+
+    SymbolNode(&mut this, declaration: &ASTDeclaration, owner: Option<&ASTDeclaration>) {
+        (this.name, this.kind, this.deprecated) = (NameOf(declaration), KindOf(declaration, owner), declaration.deprecated.IsSome());
+        (this.container, this.exported) = (this.name.Copy(), declaration.exported);
+        (this.selection, this.range) = (declaration.name_span, declaration.extent);
+        if this.range.end < this.selection.end { this.range.end = this.selection.end; }
+        if this.range.start > this.selection.start { this.range.start = this.selection.start; }
+        this.detail = DetailOf(declaration);
+
+        if declaration.kind == ASTDeclarationKind::Extend || declaration.kind == ASTDeclarationKind::Extern {
+            this.group = true;
+            this.name = if declaration.kind == ASTDeclarationKind::Extend { ExtendName(declaration as &ASTExtendDeclaration) } else { "extern \"" + this.name + "\"" };
+            if declaration.kind == ASTDeclarationKind::Extern { this.container = String(); }
+        }
+
+        if this.name.Empty() { this.name = "?".ToString(); }
+        if declaration.kind == ASTDeclarationKind::Function { return; }
+        for member in MembersOf(declaration) { if member.extent.file == declaration.extent.file { this.children.PushBack(Unique<SymbolNode>(member, Some(declaration))); } }
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut result = Object("name", Text(&this.name));
+        if !this.detail.Empty() { Put(&mut result, "detail", Text(&this.detail)); }
+        Put(&mut result, "kind", Json::Number(this.kind as f64));
+        if this.deprecated { Put(&mut result, "tags", DeprecatedTags()); }
+        Put(&mut result, "range", RangeOf(this.range));
+        Put(&mut result, "selectionRange", RangeOf(this.selection));
+
+        if !this.children.Empty() {
+            let mut children = Vector<Json>();
+            for child in this.children { children.PushBack(child.ToJson()); }
+            Put(&mut result, "children", Json::Array(children));
+        }
+
+        result
+    }
+}
+
+pub fn DeprecatedTags() -> Json {
+    let mut tags = Vector<Json>();
+    tags.PushBack(Json::Number(1.0));
+    Json::Array(tags)
+}
+
+fn KindOf(declaration: &ASTDeclaration, owner: Option<&ASTDeclaration>) -> u32 {
+    match declaration.kind {
+        ASTDeclarationKind::Function => {
+            let function = declaration as &ASTFunctionDeclaration;
+            if function.constructor { return SYMBOL_CONSTRUCTOR; }
+            if function.name.StartsWith("operator") && function.name.Length() > 8 && !IsNameByte(function.name[8]) { return SYMBOL_OPERATOR; }
+            if owner.IsNone() || owner.Unwrap().kind == ASTDeclarationKind::Extern { SYMBOL_FUNCTION } else { SYMBOL_METHOD }
+        },
+        ASTDeclarationKind::Field => SYMBOL_FIELD,
+        ASTDeclarationKind::Class => SYMBOL_CLASS,
+        ASTDeclarationKind::Structure => SYMBOL_STRUCTURE,
+        ASTDeclarationKind::Enumeration | ASTDeclarationKind::Variant => SYMBOL_ENUMERATION,
+        ASTDeclarationKind::EnumerationMember | ASTDeclarationKind::VariantMember => SYMBOL_MEMBER,
+        ASTDeclarationKind::Constant => SYMBOL_CONSTANT,
+        ASTDeclarationKind::Static => SYMBOL_VARIABLE,
+        ASTDeclarationKind::Protocol => SYMBOL_PROTOCOL,
+        ASTDeclarationKind::Type => if owner.IsSome() { SYMBOL_TYPE_PARAMETER } else { SYMBOL_CLASS },
+        _ => SYMBOL_OBJECT
+    }
+}
+
+fn ExtendName(declaration: &ASTExtendDeclaration) -> String {
+    let mut name = "extend " + declaration._type.ToString();
+    for i in 0..declaration.protocols.Length() { name += (if i == 0 { ": " } else { ", " }) + declaration.protocols[i].ToString(); }
+    name
+}
+
+fn DetailOf(declaration: &ASTDeclaration) -> String {
+    match declaration.kind {
+        ASTDeclarationKind::Function => FunctionDetail(declaration as &ASTFunctionDeclaration),
+        ASTDeclarationKind::Field => if let Some(_type) = (declaration as &ASTFieldDeclaration)._type { _type.ToString() } else { String() },
+        ASTDeclarationKind::Constant => (declaration as &ASTConstantDeclaration)._type.ToString(),
+        ASTDeclarationKind::Static => (declaration as &ASTStaticDeclaration)._type.ToString(),
+        ASTDeclarationKind::Type => if let Some(_type) = (declaration as &ASTTypeDeclaration)._type { _type.ToString() } else { String() },
+        ASTDeclarationKind::VariantMember => {
+            let mut types = Vector<String>();
+            for field in (declaration as &ASTVariantMember).fields { types.PushBack((if field.name.Empty() || field.span.end == 0 { String() } else { field.name + ": " }) + field._type.ToString()); }
+            if types.Empty() { String() } else { "(" + types.Join(", ") + ")" }
+        },
+        ASTDeclarationKind::EnumerationMember => if let Some(value) = (declaration as &ASTEnumerationMember).value { "= " + TextOf(value.span) } else { String() },
+        _ => String()
+    }
+}
+
+fn FunctionDetail(function: &ASTFunctionDeclaration) -> String {
+    let mut parts = Vector<String>();
+
+    match function.instance_kind {
+        ASTInstanceKind::Copy => { parts.PushBack("this".ToString()); },
+        ASTInstanceKind::ConstRef => { parts.PushBack("&this".ToString()); },
+        ASTInstanceKind::MutRef => { parts.PushBack("&mut this".ToString()); },
+        _ => {}
+    }
+
+    for parameter in function.parameters {
+        let name = if let Some(pattern) = parameter.pattern { TextOf(pattern.span) } else { parameter.name.Copy() };
+        parts.PushBack(if let Some(_type) = parameter._type { name + ": " + _type.ToString() } else { name });
+    }
+
+    if !function.pack_name.Empty() { parts.PushBack(function.pack_name + "..."); }
+    if function.var_arg { parts.PushBack("...".ToString()); }
+    "(" + parts.Join(", ") + ")" + (if let Some(_return) = function._return { " -> " + _return.ToString() } else { String() })
+}
+
+pub fn SymbolsOf(unit: &Unit, file: u32) -> Vector<Unique<SymbolNode>> {
+    let mut nodes = Vector<Unique<SymbolNode>>();
+    for declaration in unit.declarations { if declaration.extent.file == file && declaration.kind != ASTDeclarationKind::Use { nodes.PushBack(Unique<SymbolNode>(declaration, Option<&ASTDeclaration>::None)); } }
+    nodes.SortBy(|left, right| left.range.start < right.range.start);
+    nodes
+}
+
+pub fn DocumentSymbols(unit: &Unit, file: &SourceFile) -> Json {
+    let mut result = Vector<Json>();
+    for node in SymbolsOf(unit, FileOf(unit, file)) { result.PushBack(node.ToJson()); }
+    Json::Array(result)
+}
+
+fn FileOf(unit: &Unit, file: &SourceFile) -> u32 {
+    *unit.files.Iter().Find(|id| Sources().File(*id).Unwrap().serial == file.serial).Unwrap()
+}
+
+struct OpenBracket {
+    pub _type: TokenType,
+    pub line: usize
+}
+
+class FoldBuilder {
+    file: &SourceFile,
+    starts = Set<usize>(),
+    brackets = Vector<OpenBracket>(),
+    branches = Vector<(usize, Vector<OpenBracket>)>(),
+    pub ranges = Vector<Json>();
+
+    FoldBuilder(&mut this, file: &SourceFile) {
+        this.file = file;
+    }
+
+    pub fn Add(&mut this, first: usize, last: usize, kind: &str) {
+        if last <= first || !this.starts.Insert(first) { return; }
+        let mut range = Object("startLine", Json::Number(first as f64));
+        Put(&mut range, "endLine", Json::Number(last as f64));
+        if !kind.Empty() { Put(&mut range, "kind", Text(kind)); }
+        this.ranges.PushBack(range);
+    }
+
+    pub fn Visit(&mut this, tokens: &Vector<Token>, index: usize) {
+        let token = &tokens[index];
+        let line = this.file.Line(token.span.start);
+
+        match token._type {
+            TokenType::LeftBrace | TokenType::LeftParen | TokenType::LeftBracket => { this.brackets.PushBack(OpenBracket { _type: token._type, line: line }); },
+            TokenType::RightBrace => { this.CloseBracket(TokenType::LeftBrace, line); },
+            TokenType::RightParen => { this.CloseBracket(TokenType::LeftParen, line); },
+            TokenType::RightBracket => { this.CloseBracket(TokenType::LeftBracket, line); },
+            TokenType::PreprocessorStart => { if index + 1 < tokens.Length() { this.VisitDirective(tokens[index + 1]._type, line); } },
+            _ => {}
+        }
+    }
+
+    fn CloseBracket(&mut this, _type: TokenType, line: usize) {
+        let mut index = this.brackets.Length();
+        while index > 0 && this.brackets[index - 1]._type != _type { index -= 1; }
+        if index == 0 { return; }
+        let first = this.brackets[index - 1].line;
+        while this.brackets.Length() >= index { this.brackets.PopBack(); }
+        if line > first + 1 { this.Add(first, line - 1, ""); }
+    }
+
+    fn VisitDirective(&mut this, _type: TokenType, line: usize) {
+        match _type {
+            TokenType::If => { this.branches.PushBack((line, this.brackets.Copy())); },
+            TokenType::Elif | TokenType::Else | TokenType::Endif => {
+                if this.branches.Empty() { return; }
+                let last = this.branches.Length() - 1;
+                if line > this.branches[last].0 + 1 { this.Add(this.branches[last].0, line - 1, ""); }
+
+                if _type == TokenType::Endif {
+                    this.branches.PopBack();
+                } else {
+                    this.brackets = this.branches[last].1.Copy();
+                    this.branches[last].0 = line;
+                }
+            },
+            _ => {}
+        }
+    }
+
+    pub fn VisitGap(&mut this, start: usize, end: usize) {
+        let text = &this.file.text;
+        let mut offset = start;
+        let mut run: Option<(usize, usize)> = None;
+
+        while offset + 1 < end {
+            if text[offset] != b'/' || (text[offset + 1] != b'/' && text[offset + 1] != b'*') {
+                offset += 1;
+                continue;
+            }
+
+            let first = this.file.Line(offset as u32);
+
+            if text[offset + 1] == b'*' {
+                this.AddRun(&run);
+                run = None;
+                offset += 2;
+                while offset + 1 < end && !(text[offset] == b'*' && text[offset + 1] == b'/') { offset += 1; }
+                offset += 2;
+                this.Add(first, this.file.Line((offset - 1) as u32), "comment");
+                continue;
+            }
+
+            let alone = this.file.LineText(first).Strip().StartsWith("//");
+
+            run = match run {
+                Some(known) if known.1 + 1 == first && alone => Some((known.0, first)),
+                _ => {
+                    this.AddRun(&run);
+                    if alone { Some((first, first)) } else { None }
+                }
+            };
+
+            while offset < end && text[offset] != b'\n' { offset += 1; }
+        }
+
+        this.AddRun(&run);
+    }
+
+    fn AddRun(&mut this, run: &Option<(usize, usize)>) {
+        if let Some(lines) = run { this.Add(lines.0, lines.1, "comment"); }
+    }
+
+    pub fn AddUses(&mut this, unit: &Unit, file: u32) {
+        let mut group: Option<(usize, usize)> = None;
+
+        for declaration in unit.uses {
+            if declaration.extent.file != file { continue; }
+            let (first, last) = (this.file.Line(declaration.extent.start), this.file.Line(declaration.extent.end));
+
+            if let Some(known) = group {
+                if first == known.1 + 1 {
+                    group = Some((known.0, last));
+                    continue;
+                }
+
+                this.Add(known.0, known.1, "imports");
+            }
+
+            group = Some((first, last));
+        }
+
+        if let Some(known) = group { this.Add(known.0, known.1, "imports"); }
+    }
+}
+
+pub fn FoldingRanges(unit: &Unit, file: &SourceFile) -> Json {
+    let id = FileOf(unit, file);
+    let mut builder = FoldBuilder(file);
+    let mut lexer = Lexer();
+    let tokens = lexer.Scan(id);
+    let mut end: usize = 0;
+    builder.AddUses(unit, id);
+
+    for i in 0..tokens.Length() {
+        if tokens[i]._type == TokenType::EndOfFile { break; }
+        builder.VisitGap(end, tokens[i].span.start as usize);
+        builder.Visit(&tokens, i);
+        end = tokens[i].span.end as usize;
+    }
+
+    builder.VisitGap(end, file.text.Length());
+    let mut ranges = Vector<Json>();
+    ranges.Swap(&mut builder.ranges);
+    Json::Array(ranges)
+}
+
+fn SpanOf(node: &ASTNode) -> SourceSpan {
+    if node.kind == ASTNodeKind::Declaration && (node as &ASTDeclaration).kind != ASTDeclarationKind::Parameter { (node as &ASTDeclaration).extent } else { node.span }
+}
+
+fn Extend(chain: &mut Vector<SourceSpan>, span: SourceSpan, offset: u32) {
+    if span.start > offset || span.end < offset { return; }
+    while !Encloses(chain[chain.Length() - 1], span) { chain.PopBack(); }
+    let last = chain[chain.Length() - 1];
+    if last.start != span.start || last.end != span.end { chain.PushBack(span); }
+}
+
+fn WordAt(file: &SourceFile, id: u32, offset: u32) -> SourceSpan {
+    let (mut start, mut end) = (offset, offset);
+    while start > 0 && IsNameByte(file.text[start as usize - 1]) { start -= 1; }
+    while (end as usize) < file.text.Length() && IsNameByte(file.text[end as usize]) { end += 1; }
+    SourceSpan { file: id, start: start, end: end }
+}
+
+fn SelectionAt(unit: &Unit, file: &SourceFile, id: u32, offset: u32) -> Json {
+    let mut chain = Vector<SourceSpan>();
+    chain.PushBack(SourceSpan { file: id, start: 0, end: file.text.Length() as u32 });
+
+    for node in NodesAt(unit, id, offset) {
+        Extend(&mut chain, SpanOf(node), offset);
+        if node.kind != ASTNodeKind::Expression || (node as &ASTExpression).kind != ASTExpressionKind::Call { continue; }
+        let arguments = &(node as &ASTCallExpression).arguments;
+        if arguments.Length() > 1 { Extend(&mut chain, Joined(arguments[0].span, arguments[arguments.Length() - 1].span), offset); }
+    }
+
+    let word = WordAt(file, id, offset);
+    if word.end > word.start { Extend(&mut chain, word, offset); }
+    let mut result = Object("range", RangeOf(chain[0]));
+
+    for i in 1..chain.Length() {
+        let mut inner = Object("range", RangeOf(chain[i]));
+        Put(&mut inner, "parent", result);
+        result = inner;
+    }
+
+    result
+}
+
+pub fn SelectionRanges(unit: &Unit, file: &SourceFile, parameters: &Json) -> Json {
+    let mut result = Vector<Json>();
+    let Some(positions) = Field(parameters, "positions") else { return Json::Null; };
+    let Some(positions) = positions.AsArray() else { return Json::Null; };
+    let id = FileOf(unit, file);
+
+    for position in positions {
+        let offset = file.Offset(IntegerField(position, "line").UnwrapOr(0) as usize, IntegerField(position, "character").UnwrapOr(0) as u32);
+        result.PushBack(SelectionAt(unit, file, id, offset));
+    }
+
+    Json::Array(result)
+}

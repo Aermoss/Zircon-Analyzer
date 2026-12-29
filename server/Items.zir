@@ -1,0 +1,298 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use server::Documentation::CommentAbove;
+use server::Protocol::{Field, Object, Put, Text};
+use src::AST::*;
+use src::HIR::*;
+use src::Source::{SourceSpan, Sources};
+use src::Symbol::{Symbol, SymbolKind};
+
+pub const KIND_METHOD: u8 = 2;
+pub const KIND_FUNCTION: u8 = 3;
+pub const KIND_FIELD: u8 = 5;
+pub const KIND_VARIABLE: u8 = 6;
+pub const KIND_CLASS: u8 = 7;
+pub const KIND_PROTOCOL: u8 = 8;
+pub const KIND_MODULE: u8 = 9;
+pub const KIND_ENUMERATION: u8 = 13;
+pub const KIND_KEYWORD: u8 = 14;
+pub const KIND_MEMBER: u8 = 20;
+pub const KIND_CONSTANT: u8 = 21;
+pub const KIND_STRUCTURE: u8 = 22;
+pub const KIND_PARAMETER: u8 = 25;
+
+pub enum CallKind: u8 {
+    None, Arguments, Fields
+}
+
+pub class Client {
+    pub snippets = false,
+    pub details = false;
+
+    Client(&mut this) {}
+
+    pub fn Read(&mut this, message: &Json) {
+        let Some(completion) = Field(message, "params.capabilities.textDocument.completion.completionItem") else { return; };
+        if let Some(snippets) = completion.Get("snippetSupport") { this.snippets = snippets.AsBool().UnwrapOr(false); }
+        if let Some(details) = completion.Get("labelDetailsSupport") { this.details = details.AsBool().UnwrapOr(false); }
+    }
+}
+
+pub class Item {
+    pub label: String,
+    pub kind: u8,
+    pub rank: u32 = 0,
+    pub layer: u32 = 0,
+    pub call = CallKind::None,
+    pub generics = String(),
+    pub parameters = Vector<String>(),
+    pub description = String(),
+    pub snippet = String(),
+    pub overloads: usize = 0,
+    pub deprecated = false,
+    pub documentation = String(),
+    pub module = String(),
+    pub static_member = true,
+    pub mutating = false,
+    pub function: Option<&HIRFunctionDeclaration> = None;
+
+    Item(&mut this, label: &str, kind: u8) {
+        (this.label, this.kind) = (label.ToString(), kind);
+    }
+
+    Item(&mut this, label: &str, kind: u8, description: String) {
+        (this.label, this.kind, this.description) = (label.ToString(), kind, description);
+    }
+
+    pub fn Detail(&this) -> String {
+        match this.call {
+            CallKind::None => this.generics.Copy(),
+            CallKind::Arguments => this.generics + "(" + this.parameters.Join(", ") + ")",
+            CallKind::Fields => this.generics + " { " + this.parameters.Join(", ") + " }"
+        }
+    }
+
+    pub fn Signature(&this) -> String {
+        let mut result = this.label + this.Detail();
+        if this.description.Empty() { return result; }
+        result += if this.call == CallKind::Arguments { " -> " } else { ": " };
+        result + this.description
+    }
+
+    fn Insertion(&this, client: &Client, called: bool) -> (String, bool) {
+        if called || !client.snippets { return (this.label.Copy(), false); }
+        if !this.snippet.Empty() { return (this.snippet.Copy(), true); }
+
+        match this.call {
+            CallKind::None => (this.label.Copy(), false),
+            CallKind::Arguments => (this.label + (if this.parameters.Empty() { "()$0" } else { "($1)$0" }), true),
+            CallKind::Fields => (this.label + " { $1 }$0", true)
+        }
+    }
+
+    pub fn ToJson(&this, client: &Client, range: &Json, called: bool) -> Json {
+        let mut result = Object("label", Text(&this.label));
+        Put(&mut result, "kind", Json::Number(this.kind as f64));
+        let signature = this.Signature();
+        if signature != this.label { Put(&mut result, "detail", Text(if this.overloads == 0 { signature } else { signature + " (+" + this.overloads.ToString() + (if this.overloads == 1 { " overload)" } else { " overloads)" }) })); }
+
+        if client.details {
+            let mut details = Object("detail", Text(this.Detail() + (if this.overloads == 0 { String() } else { " +" + this.overloads.ToString() })));
+            Put(&mut details, "description", Text(if this.module.Empty() { &this.description } else { &this.module }));
+            Put(&mut result, "labelDetails", details);
+        }
+
+        let (text, snippet) = this.Insertion(client, called);
+        let mut edit = Object("range", range.Copy());
+        Put(&mut edit, "newText", Text(&text));
+        Put(&mut result, "textEdit", edit);
+        if snippet { Put(&mut result, "insertTextFormat", Json::Number(2.0)); }
+        Put(&mut result, "sortText", Text((10000 + this.rank).ToString().SubString(1)));
+
+        if this.deprecated {
+            let mut tags = Vector<Json>();
+            tags.PushBack(Json::Number(1.0));
+            Put(&mut result, "tags", Json::Array(tags));
+        }
+
+        if !this.documentation.Empty() { Put(&mut result, "documentation", Text(&this.documentation)); }
+        result
+    }
+}
+
+pub fn IsName(name: &String) -> bool {
+    if name.Empty() || name[0].IsAsciiDigit() { return false; }
+
+    for byte in name.AsBytes() {
+        if !byte.IsAsciiAlphanumeric() && *byte != b'_' { return false; }
+    }
+
+    true
+}
+
+pub fn CommentOf(span: SourceSpan) -> String {
+    if span.end == 0 { return String(); }
+    let Some(file) = Sources().File(span.file) else { return String(); };
+    let mut line = file.Line(span.start);
+    while line > 0 && file.LineText(line - 1).Strip().StartsWith("@") { line -= 1; }
+    CommentAbove(file, line)
+}
+
+fn SyntaxGenerics(types: &Vector<String>) -> String {
+    if types.Empty() { String() } else { "<" + types.Join(", ") + ">" }
+}
+
+fn Shown(_type: &HIRType) -> String {
+    if _type.IsUnit() || _type.IsVoid() { String() } else { _type.Name() }
+}
+
+pub fn FunctionItem(function: &HIRFunctionDeclaration, name: &String, method: bool) -> Unique<Item> {
+    let mut item = Unique<Item>(name, if method { KIND_METHOD } else { KIND_FUNCTION }, Shown(function._return));
+    (item.call, item.function) = (CallKind::Arguments, Some(function));
+
+    for parameter in function.parameters {
+        if parameter.name == "this" {
+            item.static_member = false;
+            item.mutating = parameter._type.IsReference() && parameter._type.IsMutable();
+            continue;
+        }
+
+        if function.caller_location.IsSome() && IsObject(function.caller_location, parameter) { continue; }
+        item.parameters.PushBack((if IsName(&parameter.name) { parameter.name.Copy() } else { "_".ToString() }) + ": " + parameter._type.Name());
+    }
+
+    if function._type.IsVariadic() { item.parameters.PushBack("...".ToString()); }
+
+    if let Some(node) = function.node {
+        item.deprecated = node.deprecated.IsSome();
+        item.documentation = CommentOf(node.name_span);
+    }
+
+    item
+}
+
+pub fn SyntaxFunctionItem(function: &ASTFunctionDeclaration, name: &String, method: bool) -> Unique<Item> {
+    let mut item = Unique<Item>(name, if method { KIND_METHOD } else { KIND_FUNCTION }, if let Some(_type) = function._return { _type.ToString() } else { String() });
+    (item.call, item.generics, item.static_member, item.mutating) = (CallKind::Arguments, SyntaxGenerics(&function.types), function.instance_kind == ASTInstanceKind::None, function.instance_kind == ASTInstanceKind::MutRef);
+
+    for parameter in function.parameters {
+        if parameter.name == "this" { continue; }
+        item.parameters.PushBack((if IsName(&parameter.name) { parameter.name.Copy() } else { "_".ToString() }) + (if let Some(_type) = parameter._type { ": " + _type.ToString() } else { String() }));
+    }
+
+    if !function.pack_name.Empty() { item.parameters.PushBack("..." + function.pack_name); }
+    if function.var_arg { item.parameters.PushBack("...".ToString()); }
+    item.deprecated = function.deprecated.IsSome();
+    item.documentation = CommentOf(function.name_span);
+    item
+}
+
+pub fn SyntaxMemberItem(member: &ASTVariantMember, name: &String, owner: &String) -> Unique<Item> {
+    let mut item = Unique<Item>(name, KIND_MEMBER, owner.Copy());
+    if member.fields.Empty() { return item; }
+    item.call = if member.structure { CallKind::Fields } else { CallKind::Arguments };
+    for field in member.fields { item.parameters.PushBack((if field.name.Empty() { String() } else { field.name + ": " }) + field._type.ToString()); }
+    item
+}
+
+pub fn MemberItem(member: &HIRVariantMember, name: &String) -> Unique<Item> {
+    let mut item = Unique<Item>(name, KIND_MEMBER, member._type.Name());
+    if member.fields.Empty() { return item; }
+    item.call = if member.structure { CallKind::Fields } else { CallKind::Arguments };
+    for field in member.fields { item.parameters.PushBack((if field.name.Empty() { String() } else { field.name + ": " }) + field._type.Name()); }
+    item
+}
+
+pub fn TypeKind(_type: &HIRType) -> u8 {
+    match _type.kind {
+        HIRTypeKind::Structure => KIND_STRUCTURE,
+        HIRTypeKind::Enumeration | HIRTypeKind::Variant => KIND_ENUMERATION,
+        _ => KIND_CLASS
+    }
+}
+
+pub fn SyntaxKind(kind: ASTDeclarationKind) -> u8 {
+    match kind {
+        ASTDeclarationKind::Function => KIND_FUNCTION,
+        ASTDeclarationKind::Structure => KIND_STRUCTURE,
+        ASTDeclarationKind::Enumeration | ASTDeclarationKind::Variant => KIND_ENUMERATION,
+        ASTDeclarationKind::Protocol => KIND_PROTOCOL,
+        ASTDeclarationKind::Constant => KIND_CONSTANT,
+        ASTDeclarationKind::Static => KIND_VARIABLE,
+        _ => KIND_CLASS
+    }
+}
+
+fn DeclarationItem(name: &String, declaration: &HIRDeclaration) -> Option<Unique<Item>> {
+    match declaration.kind {
+        HIRDeclarationKind::Function => {
+            let function = declaration as &HIRFunctionDeclaration;
+            Some(FunctionItem(function, name, !function.parameters.Empty() && function.parameters[0].name == "this"))
+        },
+        HIRDeclarationKind::Parameter => Some(Unique<Item>(name, if name == "this" { KIND_KEYWORD } else { KIND_VARIABLE }, (declaration as &HIRTypedDeclaration)._type.Name())),
+        HIRDeclarationKind::Constant => Some(Unique<Item>(name, KIND_CONSTANT, (declaration as &HIRTypedDeclaration)._type.Name())),
+        HIRDeclarationKind::Static => Some(Unique<Item>(name, KIND_VARIABLE, (declaration as &HIRTypedDeclaration)._type.Name())),
+        HIRDeclarationKind::EnumerationMember => Some(Unique<Item>(name, KIND_MEMBER, (declaration as &HIRTypedDeclaration)._type.Name())),
+        HIRDeclarationKind::VariantMember => Some(MemberItem(declaration as &HIRVariantMember, name)),
+        _ => None
+    }
+}
+
+pub fn SymbolItem(name: &String, symbol: &Symbol) -> Option<Unique<Item>> {
+    let mut item = match symbol.kind {
+        SymbolKind::Type => {
+            let _type = symbol._type?;
+            let shown = _type.Name();
+            Unique<Item>(name, if symbol.parameter { KIND_PARAMETER } else { TypeKind(_type) }, if shown == name { String() } else { shown })
+        },
+        SymbolKind::Pattern => Unique<Item>(name, KIND_VARIABLE, (symbol.pattern? as &HIRIdentifierPattern)._type.Name()),
+        SymbolKind::Expression => Unique<Item>(name, KIND_VARIABLE, symbol.expression?._type.Name()),
+        SymbolKind::Declaration => DeclarationItem(name, symbol.declaration?)?,
+        SymbolKind::Protocol => Unique<Item>(name, KIND_PROTOCOL),
+        SymbolKind::Generic => {
+            let generic = symbol.generic?;
+
+            if generic.declaration.kind == ASTDeclarationKind::Function {
+                let function = generic.declaration as &ASTFunctionDeclaration;
+                return Some(SyntaxFunctionItem(function, name, function.instance_kind != ASTInstanceKind::None));
+            }
+
+            let mut item = Unique<Item>(name, SyntaxKind(generic.declaration.kind));
+            item.generics = SyntaxGenerics(&generic.types);
+            item
+        },
+        _ => { return None; }
+    };
+
+    if symbol.IsFunction() { return Some(item); }
+    if let Some(node) = symbol.node { item.deprecated = node.deprecated.IsSome(); }
+    if symbol.kind != SymbolKind::Pattern && !symbol.parameter { item.documentation = CommentOf(symbol.span); }
+    Some(item)
+}
+
+pub fn SymbolType(symbol: &Symbol) -> Option<&HIRType> {
+    match symbol.kind {
+        SymbolKind::Pattern => Some((symbol.pattern? as &HIRIdentifierPattern)._type),
+        SymbolKind::Expression => Some(symbol.expression?._type),
+        SymbolKind::Declaration => {
+            let declaration = symbol.declaration?;
+            if declaration.kind == HIRDeclarationKind::Function { Some((declaration as &HIRFunctionDeclaration)._return) } else { Some((declaration as &HIRTypedDeclaration)._type) }
+        },
+        _ => None
+    }
+}

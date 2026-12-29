@@ -1,0 +1,367 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::ptr::SameObject;
+use server::Protocol::{Field, IntegerField, Object, Put, Text};
+use server::Syntax::{IsLibraryName, NameSpanOf, ShowsInstance, SpaceBefore, Walker};
+use server::View::{PositionAt, TextOf, View};
+use src::AST::*;
+use src::Index::{IsSameSpan, KeyOf, Reference, SemanticKind};
+use src::Source::{SourceFile, SourceSpan};
+
+const TYPE_HINT: f64 = 1.0;
+const PARAMETER_HINT: f64 = 2.0;
+const LONGEST_TYPE: usize = 32;
+
+pub class HintSettings {
+    pub types = true,
+    pub parameters = true,
+    pub closures = true;
+
+    HintSettings(&mut this) {}
+
+    pub fn Read(&mut this, options: &Json) {
+        (this.types, this.parameters, this.closures) = (Flag(options, "inlayHints.types"), Flag(options, "inlayHints.parameters"), Flag(options, "inlayHints.closures"));
+    }
+}
+
+fn Flag(options: &Json, path: &str) -> bool {
+    let Some(value) = Field(options, path) else { return true; };
+
+    match value {
+        Json::Bool(flag) => *flag,
+        _ => true
+    }
+}
+
+fn Collapsed(name: &String, limit: usize) -> String {
+    let mut result = String();
+    let mut depth: usize = 0;
+    let mut previous = ' ';
+
+    for character in name.Chars() {
+        if character == '>' && previous != '-' {
+            if depth > 0 { depth -= 1; }
+            if depth == limit { result += "…"; }
+        }
+
+        if depth <= limit { result += character; }
+        if character == '<' { depth += 1; }
+        previous = character;
+    }
+
+    result
+}
+
+fn Characters(text: &String) -> usize {
+    let mut count: usize = 0;
+    for byte in text.AsBytes() { if *byte & 0xC0 != 0x80 { count += 1; } }
+    count
+}
+
+pub fn Shortened(name: &String) -> String {
+    if Characters(name) <= LONGEST_TYPE { return name.Copy(); }
+
+    for limit in 0..3usize {
+        let text = Collapsed(name, 2 - limit);
+        if Characters(&text) <= LONGEST_TYPE { return text; }
+    }
+
+    let text = Collapsed(name, 0);
+    let mut result = String();
+    let mut count: usize = 0;
+
+    for character in text.Chars() {
+        count += 1;
+        if count >= LONGEST_TYPE { break; }
+        result += character;
+    }
+
+    result + "…"
+}
+
+fn Plain(name: &String) -> String {
+    name.Replace("_", "").ToLower()
+}
+
+fn IsSimilar(argument: &String, parameter: &String) -> bool {
+    let (left, right) = (Plain(argument), Plain(parameter));
+    !left.Empty() && !right.Empty() && (left.EndsWith(&right) || left.StartsWith(&right))
+}
+
+fn NamesOf(expression: &ASTExpression) -> Vector<String> {
+    let mut names = Vector<String>();
+
+    match expression.kind {
+        ASTExpressionKind::Path => {
+            let segments = &(expression as &ASTPathExpression).path.segments;
+            if !segments.Empty() { names.PushBack(segments[segments.Length() - 1].name.Copy()); }
+            if segments.Length() > 1 { names.PushBack(segments[segments.Length() - 2].name.Copy()); }
+        },
+        ASTExpressionKind::MemberAccess => {
+            names.PushBack((expression as &ASTMemberAccessExpression).member.Copy());
+            if (expression as &ASTMemberAccessExpression).member == "Copy" { names += NamesOf((expression as &ASTMemberAccessExpression).expression); }
+        },
+        ASTExpressionKind::Call => { names = NamesOf((expression as &ASTCallExpression).expression); },
+        ASTExpressionKind::Unary => { names = NamesOf((expression as &ASTUnaryExpression).operand); },
+        ASTExpressionKind::Try => { names = NamesOf((expression as &ASTTryExpression).expression); },
+        ASTExpressionKind::Cast => { names = NamesOf((expression as &ASTCastExpression).expression); },
+        ASTExpressionKind::Literal => {
+            if (expression as &ASTLiteral).kind == ASTLiteralKind::Structure { names = NamesOf((expression as &ASTStructureLiteral).target); }
+        },
+        _ => {}
+    }
+
+    names
+}
+
+fn IsPlainName(name: &String) -> bool {
+    match name {
+        "value" | "other" | "text" | "pattern" | "predicate" | "condition" | "message" | "item" | "element" => true,
+        _ => false
+    }
+}
+
+class HintBuilder: Walker {
+    view: &View,
+    settings: &HintSettings,
+    file: &SourceFile,
+    start: u32,
+    end: u32,
+    library: bool,
+    silent = Vector<&ASTNode>(),
+    pub hints = Vector<Json>();
+
+    HintBuilder(&mut this, view: &View, settings: &HintSettings, start: u32, end: u32): Walker() {
+        (this.view, this.settings, this.file) = (view, settings, view.Source());
+        (this.start, this.end, this.library) = (start, end, IsLibraryName(&view.project.ModuleName(&this.file.path)));
+    }
+
+    pub override fn Enter(&mut this, node: &ASTNode) -> bool {
+        match node.kind {
+            ASTNodeKind::Type | ASTNodeKind::Path => false,
+            ASTNodeKind::Declaration => this.EnterDeclaration(node as &ASTDeclaration),
+            ASTNodeKind::Statement => {
+                if !this.IsVisible(node.span) { return false; }
+                if (node as &ASTStatement).kind == ASTStatementKind::Variable { this.EnterBinding(node as &ASTLetStatement); }
+                true
+            },
+            ASTNodeKind::Pattern => {
+                if !this.IsVisible(node.span) || !this.settings.types || this.IsSilent(node) || this.IsInInstance() { return false; }
+                if (node as &ASTPattern).kind == ASTPatternKind::Identifier { this.AddBinding(node.span.end - (node as &ASTIdentifierPattern).name.Length() as u32, node.span.end); }
+                true
+            },
+            ASTNodeKind::Expression => {
+                if !this.IsVisible(node.span) { return false; }
+                if (node as &ASTExpression).kind == ASTExpressionKind::Call { this.AddArguments(node as &ASTCallExpression); }
+                if (node as &ASTExpression).kind == ASTExpressionKind::Lambda { this.AddResult(node as &ASTLambdaExpression); }
+                true
+            }
+        }
+    }
+
+    fn IsVisible(&this, span: SourceSpan) -> bool {
+        span.file == this.view.file && span.start <= this.end && span.end >= this.start
+    }
+
+    fn IsInInstance(&this) -> bool {
+        this.parents.Iter().Any(|node| ShowsInstance(*node, this.library))
+    }
+
+    fn IsSilent(&this, node: &ASTNode) -> bool {
+        this.silent.Iter().Any(|other| SameObject(*other, node))
+    }
+
+    fn EnterDeclaration(&mut this, declaration: &ASTDeclaration) -> bool {
+        if declaration.kind != ASTDeclarationKind::Parameter { return this.IsVisible(declaration.extent); }
+        if this.IsInInstance() { return false; }
+        let parameter = declaration as &ASTParameterDeclaration;
+        if parameter._type.IsSome() { return false; }
+        if !this.settings.closures { return false; }
+        if parameter.pattern.IsNone() { this.AddBinding(parameter.name_span.start, parameter.name_span.start + parameter.name.Length() as u32); }
+        true
+    }
+
+    fn EnterBinding(&mut this, binding: &ASTLetStatement) {
+        let obvious = binding.pattern.kind == ASTPatternKind::Identifier && binding.initializer.IsSome() && this.IsObvious(binding.initializer.Unwrap());
+        if binding._type.IsSome() || obvious { this.silent.PushBack(binding.pattern); }
+    }
+
+    fn ReferenceAt(&this, start: u32) -> Option<Reference> {
+        for reference in this.view.index.At(this.view.file, start) {
+            if reference.span.start == start && (reference.kind == SemanticKind::Local || reference.kind == SemanticKind::Parameter) && IsSameSpan(reference.span, reference.target) { return Some(*reference); }
+        }
+
+        None
+    }
+
+    fn AddBinding(&mut this, start: u32, end: u32) {
+        let Some(reference) = this.ReferenceAt(start) else { return; };
+        if reference._type == 0 || end < this.start || end > this.end { return; }
+        this.AddType(end, ": ", &this.view.index.types[reference._type as usize].name);
+    }
+
+    fn AddType(&mut this, offset: u32, prefix: &str, name: &String) {
+        if name.Empty() || name == "!" { return; }
+        let short = Shortened(name);
+        let mut hint = Object("position", PositionAt(this.file, offset));
+        Put(&mut hint, "label", Text(prefix + short));
+        Put(&mut hint, "kind", Json::Number(TYPE_HINT));
+        if short != name { Put(&mut hint, "tooltip", Text(name)); }
+        this.hints.PushBack(hint);
+    }
+
+    fn AddResult(&mut this, lambda: &ASTLambdaExpression) {
+        if !this.settings.closures || lambda.function._return.IsSome() || this.IsInInstance() { return; }
+        let Some(body) = lambda.function.body else { return; };
+        let Some(result) = this.view.index.results.Get(&KeyOf(lambda.span)) else { return; };
+        let name = &this.view.index.types[*result as usize].name;
+        let offset = SpaceBefore(this.file, body.span.start as usize);
+        if name == "()" || offset == 0 || this.file.text[offset - 1] != b'|' || (offset as u32) < this.start || offset as u32 > this.end { return; }
+        this.AddType(offset as u32, " -> ", name);
+    }
+
+    fn IsTypeName(&this, expression: &ASTExpression) -> bool {
+        if expression.kind != ASTExpressionKind::Path { return false; }
+        let Some(span) = NameSpanOf(expression) else { return false; };
+
+        for reference in this.view.index.At(span.file, span.start) {
+            if reference.kind != SemanticKind::Type && reference.kind != SemanticKind::TypeParameter { continue; }
+            if !(expression as &ASTPathExpression).path.segments.Back().Unwrap().types.Empty() { return true; }
+            return reference._type == 0 || !this.view.index.types[reference._type as usize].name.Contains('<');
+        }
+
+        false
+    }
+
+    fn NamesOwnType(&this, expression: &ASTExpression) -> bool {
+        if expression.kind != ASTExpressionKind::Path { return false; }
+        let segments = &(expression as &ASTPathExpression).path.segments;
+        if segments.Length() < 2 { return false; }
+
+        for reference in this.view.index.At(this.view.file, segments[segments.Length() - 1].span.start) {
+            if reference.kind == SemanticKind::Member && reference._type != 0 { return this.view.index.types[reference._type as usize].name == segments[segments.Length() - 2].name; }
+        }
+
+        false
+    }
+
+    fn IsObvious(&this, expression: &ASTExpression) -> bool {
+        match expression.kind {
+            ASTExpressionKind::Cast => true,
+            ASTExpressionKind::Path => this.NamesOwnType(expression),
+            ASTExpressionKind::Call => this.IsTypeName((expression as &ASTCallExpression).expression) || this.NamesOwnType((expression as &ASTCallExpression).expression),
+            ASTExpressionKind::Unary => (expression as &ASTUnaryExpression).kind == ASTUnaryKind::Negate && this.IsObvious((expression as &ASTUnaryExpression).operand),
+            ASTExpressionKind::Block => {
+                let block = expression as &ASTBlockExpression;
+                block.statements.Empty() && block.tail.IsSome() && this.IsObvious(block.tail.Unwrap())
+            },
+            ASTExpressionKind::Literal => match (expression as &ASTLiteral).kind {
+                ASTLiteralKind::Boolean | ASTLiteralKind::Character | ASTLiteralKind::String | ASTLiteralKind::ByteString => true,
+                ASTLiteralKind::Integer => !(expression as &ASTIntegerLiteral).suffix.Empty(),
+                ASTLiteralKind::Float => !(expression as &ASTFloatLiteral).suffix.Empty(),
+                ASTLiteralKind::Structure => this.IsTypeName((expression as &ASTStructureLiteral).target),
+                _ => false
+            },
+            _ => false
+        }
+    }
+
+    fn FunctionOf(&this, call: &ASTCallExpression) -> Option<&ASTFunctionDeclaration> {
+        if call.expression.kind != ASTExpressionKind::Path && call.expression.kind != ASTExpressionKind::MemberAccess { return None; }
+        let span = NameSpanOf(call.expression)?;
+        let mut target: Option<SourceSpan> = None;
+
+        for reference in this.view.index.At(span.file, span.start) {
+            if reference.kind != SemanticKind::Function || reference.span.start != span.start || reference.target.end == 0 { continue; }
+
+            if let Some(known) = target {
+                if !IsSameSpan(known, reference.target) { return None; }
+            }
+
+            target = Some(reference.target);
+        }
+
+        let definition = this.view.project.DefinitionAt(target?)?;
+        if definition.declaration.kind == ASTDeclarationKind::Function { Some(definition.declaration as &ASTFunctionDeclaration) } else { None }
+    }
+
+    fn AddArguments(&mut this, call: &ASTCallExpression) {
+        if !this.settings.parameters || call.arguments.Empty() { return; }
+        let Some(function) = this.FunctionOf(call) else { return; };
+        let single = function.parameters.Length() == 1;
+        if call.arguments.Length() > function.parameters.Length() && !function.var_arg && function.pack_name.Empty() { return; }
+
+        for i in 0..call.arguments.Length() {
+            let argument = call.arguments[i];
+            if i >= function.parameters.Length() || argument.kind == ASTExpressionKind::PackSplat { return; }
+            let parameter = function.parameters[i];
+            if parameter.pattern.IsSome() || argument.span.start < this.start || argument.span.start > this.end || this.IsHidden(function, parameter, argument, single) { continue; }
+            this.AddParameter(this.ArgumentStart(argument), parameter);
+        }
+    }
+
+    fn ArgumentStart(&this, argument: &ASTExpression) -> u32 {
+        let mut start = argument.span.start as usize;
+
+        loop {
+            let before = SpaceBefore(this.file, start);
+            if before < 2 || this.file.text[before - 1] != b'(' { return start as u32; }
+            let outer = SpaceBefore(this.file, before - 1);
+            if outer == 0 || (this.file.text[outer - 1] != b'(' && this.file.text[outer - 1] != b',') { return start as u32; }
+            start = before - 1;
+        }
+    }
+
+    fn IsHidden(&this, function: &ASTFunctionDeclaration, parameter: &ASTParameterDeclaration, argument: &ASTExpression, single: bool) -> bool {
+        let name = &parameter.name;
+        if name.Length() <= 1 || Plain(name).Length() <= 1 { return true; }
+
+        if single {
+            if IsPlainName(name) || Plain(&function.name).EndsWith(&Plain(name)) { return true; }
+            if function.name.StartsWith("Set") || function.name.StartsWith("With") { return true; }
+        }
+
+        NamesOf(argument).Iter().Any(|text| IsSimilar(text, name))
+    }
+
+    fn AddParameter(&mut this, offset: u32, parameter: &ASTParameterDeclaration) {
+        let mut hint = Object("position", PositionAt(this.file, offset));
+        Put(&mut hint, "label", Text(parameter.name + ":"));
+        Put(&mut hint, "kind", Json::Number(PARAMETER_HINT));
+        Put(&mut hint, "paddingRight", Json::Bool(true));
+        if let Some(_type) = parameter._type { Put(&mut hint, "tooltip", Text(parameter.name + ": " + TextOf(_type.span))); }
+        this.hints.PushBack(hint);
+    }
+}
+
+pub fn InlayHints(view: &View, settings: &HintSettings, parameters: &Json) -> Json {
+    let Some(unit) = view.Syntax() else { return Json::Null; };
+    let file = view.Source();
+    let (mut start, mut end) = (0u32, file.text.Length() as u32);
+
+    if let Some(range) = Field(parameters, "range") {
+        start = file.Offset(IntegerField(range, "start.line").UnwrapOr(0) as usize, IntegerField(range, "start.character").UnwrapOr(0) as u32);
+        end = file.Offset(IntegerField(range, "end.line").UnwrapOr(0) as usize, IntegerField(range, "end.character").UnwrapOr(0) as u32);
+    }
+
+    let mut builder = HintBuilder(view, settings, start, end);
+    builder.Unit(unit, view.file);
+    let mut hints = Vector<Json>();
+    hints.Swap(&mut builder.hints);
+    Json::Array(hints)
+}

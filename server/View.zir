@@ -1,0 +1,83 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use server::Analyzer::{Project, Root};
+use server::Protocol::{IntegerField, Object, Put, Text, UriOf};
+use src::Index::{Index, Reference};
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Unit::Unit;
+
+pub fn PositionAt(file: &SourceFile, offset: u32) -> Json {
+    let mut result = Object("line", Json::Number(file.Line(offset) as f64));
+    Put(&mut result, "character", Json::Number(file.Units(offset) as f64));
+    result
+}
+
+pub fn RangeOf(span: SourceSpan) -> Json {
+    let file = Sources().File(span.file).Unwrap();
+    let mut result = Object("start", PositionAt(file, span.start));
+    Put(&mut result, "end", PositionAt(file, span.end));
+    result
+}
+
+pub fn LocationOf(span: SourceSpan) -> Option<Json> {
+    if span.end == 0 { return None; }
+    let file = Sources().File(span.file)?;
+    let mut result = Object("uri", Text(UriOf(&file.path)));
+    Put(&mut result, "range", RangeOf(span));
+    Some(result)
+}
+
+pub fn TextOf(span: SourceSpan) -> String {
+    let Some(file) = Sources().File(span.file) else { return String(); };
+    file.Cut(span.start as usize, (span.end - span.start) as usize)
+}
+
+pub class View {
+    pub project: &mut Project,
+    pub root: &Root,
+    pub roots = Vector<&Root>(),
+    pub index: &Index,
+    pub waiting: Option<&u32> = None,
+    pub key: String,
+    pub file: u32;
+
+    View(&mut this, project: &mut Project, root: &Root, key: &String) {
+        (this.project, this.root, this.key) = (project, root, key.Copy());
+        this.index = &**root.index.AsRef().Unwrap();
+        this.file = root.files[key].id;
+        this.roots.PushBack(root);
+    }
+
+    pub fn Source(&this) -> &SourceFile {
+        Sources().File(this.file).Unwrap()
+    }
+
+    pub fn Syntax(&this) -> Option<&Unit> {
+        this.project.UnitOf(&this.key)
+    }
+
+    pub fn OffsetOf(&this, position: &Json) -> u32 {
+        let line = IntegerField(position, "line").UnwrapOr(0);
+        let character = IntegerField(position, "character").UnwrapOr(0);
+        this.Source().Offset(line as usize, character as u32)
+    }
+
+    pub fn At(&this, position: &Json) -> Vector<Reference> {
+        this.index.At(this.file, this.OffsetOf(position))
+    }
+}

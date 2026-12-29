@@ -1,0 +1,251 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::atom::AtomicLoad32;
+use std::file::{EntryKind, ListFolder};
+use std::json::Json;
+use std::map::Map;
+use std::path::Path;
+use std::set::Set;
+use server::Analyzer::{FileKey, Project};
+use server::Outline::{DeprecatedTags, SymbolNode, SymbolsOf, SYMBOL_FIELD, SYMBOL_TYPE_PARAMETER};
+use server::Protocol::{Answer, Object, Put, Text, UriOf};
+use server::View::RangeOf;
+use src::Source::{PathKey, Sources};
+
+const RESULT_LIMIT: usize = 200;
+const MAX_FOLDER_DEPTH: usize = 32;
+const LIBRARY_PENALTY: i64 = 400;
+
+class SymbolEntry {
+    pub name: String,
+    pub plain: String,
+    pub container: String,
+    pub kind: u32,
+    pub deprecated: bool,
+    pub exported: bool,
+    pub range: Json;
+
+    SymbolEntry(&mut this, node: &SymbolNode, container: &String) {
+        (this.name, this.plain, this.container) = (node.name.Copy(), node.name.ToLower(), container.Copy());
+        (this.kind, this.deprecated, this.exported, this.range) = (node.kind, node.deprecated, node.exported, RangeOf(node.selection));
+    }
+}
+
+class FileSymbols {
+    pub uri: String,
+    pub module: String,
+    pub entries = Vector<Unique<SymbolEntry>>();
+
+    FileSymbols(&mut this, path: &String, module: String) {
+        (this.uri, this.module) = (UriOf(path), module);
+    }
+
+    pub fn Add(&mut this, nodes: &Vector<Unique<SymbolNode>>, container: &String) {
+        for node in nodes {
+            if node.kind == SYMBOL_FIELD || node.kind == SYMBOL_TYPE_PARAMETER { continue; }
+            if !node.group { this.entries.PushBack(Unique<SymbolEntry>(&**node, container)); }
+            this.Add(&node.children, container + (if node.container.Empty() { "" } else { "::" }) + node.container);
+        }
+    }
+}
+
+pub class SourcePath {
+    pub path: String,
+    pub key: String,
+    pub penalty: i64;
+
+    SourcePath(&mut this, path: String, penalty: i64) {
+        (this.key, this.penalty) = (FileKey(&path), penalty);
+        this.path = path;
+    }
+}
+
+pub class SymbolCache {
+    pub paths = Vector<SourcePath>(),
+    pub files = Map<String, Unique<FileSymbols>>();
+
+    SymbolCache(&mut this) {}
+
+    pub fn Remove(&mut this, key: &String) {
+        this.files.Remove(key);
+    }
+
+    pub fn Forget(&mut this) {
+        this.paths.Clear();
+        this.files.Clear();
+    }
+}
+
+fn IsSkipped(name: &String) -> bool {
+    name.StartsWith('.') || name == "node_modules" || name == "bin" || name == "build"
+}
+
+fn ListSources(folder: &Path, penalty: i64, depth: usize, seen: &mut Set<String>, paths: &mut Vector<SourcePath>) {
+    if !seen.Insert(PathKey(folder)) { return; }
+    let Ok(entries) = ListFolder(folder) else { return; };
+
+    for entry in entries {
+        let path = folder.Join(&entry.name);
+
+        if entry.kind == EntryKind::File {
+            if entry.name.EndsWith(".zir") { paths.PushBack(SourcePath(path.ToString(), penalty)); }
+        } else if entry.kind == EntryKind::Folder && depth < MAX_FOLDER_DEPTH && !IsSkipped(&entry.name) {
+            ListSources(&path, penalty, depth + 1, seen, paths);
+        }
+    }
+}
+
+pub fn SourcesOf(project: &mut Project) -> &Vector<SourcePath> {
+    if project.symbols.paths.Empty() {
+        let mut seen = Set<String>();
+        let mut paths = Vector<SourcePath>();
+
+        for include in project.Includes() {
+            ListSources(&Path(include).Join("std").Normalize(), LIBRARY_PENALTY, 1, &mut seen, &mut paths);
+            seen.Insert(PathKey(Path(include).Join("vendor").Normalize()));
+        }
+
+        for path in project.SourcePaths() { paths.PushBack(SourcePath(path.Copy(), 0)); }
+        project.symbols.paths = paths;
+    }
+
+    &project.symbols.paths
+}
+
+fn Collect(project: &mut Project, source: &SourcePath) {
+    let known = project.UnitOf(&source.key).IsSome();
+    let mut symbols = Unique<FileSymbols>(&source.path, project.ModuleName(&source.path));
+
+    if let Some(unit) = project.Open(&source.path) {
+        if let Some(id) = unit.files.Iter().Find(|id| FileKey(&Sources().File(*id).Unwrap().path) == source.key) {
+            symbols.Add(&SymbolsOf(unit, *id), &symbols.module.Copy());
+        }
+    }
+
+    if !known { project.Drop(&source.key); }
+    project.symbols.files[source.key.Copy()] = symbols;
+}
+
+fn IsUpper(byte: u8) -> bool {
+    byte >= b'A' && byte <= b'Z'
+}
+
+fn StartsWord(name: &String, index: usize) -> bool {
+    if index == 0 { return true; }
+    let (current, previous) = (name[index], name[index - 1]);
+    (IsUpper(current) && !IsUpper(previous)) || (previous == b'_' && current != b'_')
+}
+
+fn WordMatch(name: &String, plain: &String, query: &String) -> bool {
+    let mut next: usize = 0;
+    let mut inside = false;
+
+    for i in 0..plain.Length() {
+        if next == query.Length() { break; }
+        inside = (inside || StartsWord(name, i)) && plain[i] == query[next];
+        if inside { next += 1; }
+    }
+
+    next == query.Length()
+}
+
+fn IsSubsequence(text: &String, query: &String) -> bool {
+    let mut next: usize = 0;
+    for byte in text.AsBytes() { if next < query.Length() && *byte == query[next] { next += 1; } }
+    next == query.Length()
+}
+
+fn Score(entry: &SymbolEntry, query: &String, plain: &String) -> Option<i64> {
+    if query.Empty() { return Some(0); }
+    if entry.plain.Length() < plain.Length() { return None; }
+    let extra = (entry.plain.Length() - plain.Length()) as i64;
+    if entry.name == query { return Some(3000); }
+    if entry.plain == plain { return Some(2900); }
+    if entry.name.StartsWith(query) { return Some(2100 - extra); }
+    if entry.plain.StartsWith(plain) { return Some(2000 - extra); }
+    if WordMatch(&entry.name, &entry.plain, plain) { return Some(1500 - extra); }
+    if entry.plain.Contains(plain) { return Some(1000 - extra); }
+    if IsSubsequence(&entry.plain, plain) { Some(100 - extra * 4) } else { None }
+}
+
+struct Match {
+    pub score: i64,
+    pub entry: &SymbolEntry,
+    pub file: &FileSymbols
+}
+
+fn Describe(found: &Match) -> Json {
+    let mut location = Object("uri", Text(&found.file.uri));
+    Put(&mut location, "range", found.entry.range.Copy());
+    let mut result = Object("name", Text(&found.entry.name));
+    Put(&mut result, "kind", Json::Number(found.entry.kind as f64));
+    Put(&mut result, "location", location);
+    if !found.entry.container.Empty() { Put(&mut result, "containerName", Text(&found.entry.container)); }
+    if found.entry.deprecated { Put(&mut result, "tags", DeprecatedTags()); }
+    result
+}
+
+pub fn WorkspaceSymbols(projects: &Vector<&mut Project>, text: &String, interrupt: &u32) -> Answer {
+    let mut matches = Vector<Match>();
+    let mut seen = Set<String>();
+    let (mut query, mut container) = (text.Strip(), String());
+
+    while let Some(index) = query.Find("::") {
+        container += (if container.Empty() { "" } else { "::" }) + query.SubString(0, index).ToLower();
+        query = query.SubString(index + 2);
+    }
+
+    let plain = query.ToLower();
+
+    for project in projects {
+        for source in SourcesOf(project) {
+            if !seen.Insert(source.key.Copy()) { continue; }
+
+            if !project.symbols.files.Contains(&source.key) {
+                if AtomicLoad32(interrupt) != 0 { return Answer::Later; }
+                Collect(project, source);
+            }
+
+            let file = &**project.symbols.files.Get(&source.key).Unwrap();
+
+            for entry in file.entries {
+                if !container.Empty() && !("::" + entry.container.ToLower()).EndsWith(&container) { continue; }
+                if let Some(score) = Score(&**entry, &query, &plain) { matches.PushBack(Match { score: score - source.penalty, entry: &**entry, file: file }); }
+            }
+        }
+    }
+
+    matches.SortBy(|left, right| left.score > right.score || (left.score == right.score && left.entry.name < right.entry.name));
+    let mut result = Vector<Json>();
+    for found in matches { if result.Length() < RESULT_LIMIT { result.PushBack(Describe(found)); } }
+    Answer::Value(Json::Array(result))
+}
+
+pub fn ExportsOf(project: &mut Project, name: &String) -> Vector<String> {
+    let mut modules = Vector<String>();
+
+    for source in SourcesOf(project) {
+        if !project.symbols.files.Contains(&source.key) { Collect(project, source); }
+        let file = &**project.symbols.files.Get(&source.key).Unwrap();
+
+        for entry in file.entries {
+            if &entry.name == name && entry.exported && entry.container == file.module && !modules.Contains(&file.module) { modules.PushBack(file.module.Copy()); }
+        }
+    }
+
+    modules
+}

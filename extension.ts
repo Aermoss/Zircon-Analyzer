@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { LanguageFeatures } from "./features";
+import { AnalyzerServer, ServerOptions } from "./server";
 
 const HOVER_MAP: Record<string, string> = {
     bool: "Boolean value", char: "Unicode scalar value, 32 bits. `'c'` is a `char`, `b'c'` is a `u8` and `b\"abc\"` is a `&[u8; 3]`",
@@ -47,31 +49,46 @@ const KEYWORD_DOCS: Record<string, string> = {
     return: "Returns from the current function.",
     as: "Casts a value to another type.",
     in: "Separates the pattern from the iterated value in a `for` loop.",
-    new: "Allocates an object on the heap.",
-    delete: "Frees an object allocated with `new`.",
     this: "The current object inside a method.",
     operator: "Declares an operator overload, such as `operator+`, `operator[]` or `operator[]=` (called by `x[i] = value`).",
     asm: "Inline assembly.",
-    unsafe: "`unsafe { ... }` allows operations the compiler cannot check: calling an `unsafe fn` or an `extern` function, dereferencing, indexing or deleting a raw pointer, using a `static mut`, inline `asm`, and casts from an integer to a pointer or enum, between unrelated pointer types, from a pointer to a function or between function types. `unsafe fn` marks a function or method whose callers must use an `unsafe` block; its own body is not an unsafe context.",
+    unsafe: "`unsafe { ... }` allows operations the compiler cannot check: calling an `unsafe fn` or an `extern` function, dereferencing or indexing a raw pointer, using a `static mut`, inline `asm`, and casts from an integer to a pointer or enum, between unrelated pointer types, from a pointer to a function or between function types. `unsafe fn` marks a function or method whose callers must use an `unsafe` block; its own body is not an unsafe context.",
     volatile: "Marks memory accesses that must not be optimized away.",
     async: "Declares an asynchronous function.",
     await: "Waits for an asynchronous result.",
     use: "Brings names from another file: `use std::io::WriteLine;`, `use std::map::{Map, MapIterator as Entries};`, `use src::AST::*;`. `use std::math;` brings the module itself, for `math::Max`. `pub use` passes the names on, and the members of an enum can be brought too: `use Color::*;`.",
-    include: "Pastes the text of a file here: `#[include \"generated/Table.zir\" : *]`. Use `use` for modules."
+    include: "Pastes the text of a file here: `#[include \"generated/Table.zir\" : *]`. Use `use` for modules.",
+    define: "Defines a name for the `#[if]` directives in the rest of this file, like `-D` on the command line: `#[define DEBUG]`. Use `const` for a value.",
+    embed: "Puts the content of a file into the program as a byte string: `static FONT: &[u8] = #[embed \"font.bin\"];`. The path is relative to this file."
+};
+
+const ATTRIBUTE_DOCS: Record<string, string> = {
+    deprecated: "Warns where the declaration is used: `@deprecated(\"use 'Open' instead\")`.",
+    inline: "Suggests placing the function's code at its calls. `@inline(always)` asks for it even without optimizations, `@inline(never)` prevents it.",
+    must_use: "Warns when the returned value is ignored.",
+    track_caller: "Reports the caller's location when the function panics.",
+    nomangle: "Keeps the function's name unchanged in the object file.",
+    packed: "Lays out a structure without padding.",
+    align: "Sets the alignment of a static in bytes: `@align(16)`."
 };
 
 const KEYWORDS = [
     "if", "else", "for", "while", "loop", "match", "return", "break", "continue",
     "let", "mut", "move", "const", "volatile", "virtual", "override", "fn", "class", "struct", "enum", "extend", "protocol", "where", "type",
-    "use", "extern", "asm", "unsafe", "safe", "async", "await", "static", "pub", "as", "operator", "new", "delete",
-    "in", "include", "this"
+    "use", "extern", "asm", "unsafe", "safe", "async", "await", "static", "pub", "as", "operator",
+    "in", "include", "define", "embed", "this"
 ];
 const TYPES = ["void", "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "str", "This"];
 const CONSTANTS = ["true", "false", "null", "undefined"];
 const IDENTIFIER = "[A-Za-z_][A-Za-z0-9_]*";
+const IGNORED_FOLDER = /[\\/](?:\.git|node_modules)(?:[\\/]|$)/;
 const LABEL_PATTERN = /^'[A-Za-z_][A-Za-z0-9_]*$/;
 const DIAGNOSTIC_PATTERN = /^(.*):(\d+):(\d+): (Error|Fatal Error|Warning|Info): (.+)$/;
 const ANSI_ESCAPE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+
+function documentation(texts: Record<string, string>, word: string): string | undefined {
+    return Object.hasOwn(texts, word) ? texts[word] : undefined;
+}
 
 function inferredField(text: string): RegExpExecArray | null {
     const field = new RegExp(`^\\s*(?:pub\\s+)?(${IDENTIFIER})\\s*=\\s*([\\s\\S]+?)\\s*$`).exec(text);
@@ -114,9 +131,38 @@ function findCompiler(folder?: vscode.WorkspaceFolder): string | undefined {
     return candidates.find(candidate => candidate && executableFile(candidate));
 }
 
-function includePath(compilerPath: string): string | undefined {
+function findServer(compilerPath: string | undefined, extensionPath: string): string | undefined {
+    if (!compilerPath && !includePath(compilerPath)) return undefined;
+    const configured = vscode.workspace.getConfiguration("zircon").get<string>("serverPath");
+    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+    const candidates = configured ? [path.resolve(folder, configured)] : [];
+    candidates.push(path.join(extensionPath, "bin", process.platform === "win32" ? "zircon-analyzer.exe" : "zircon-analyzer"));
+    return candidates.find(executableFile);
+}
+
+function serverOptions(compilerPath: string | undefined): ServerOptions {
+    const include = includePath(compilerPath) || (compilerPath ? path.resolve(path.dirname(compilerPath), "..", "include") : "");
+    const folders = vscode.workspace.workspaceFolders || [];
+    const config = vscode.workspace.getConfiguration("zircon");
+
+    return {
+        include,
+        inlayHints: {
+            types: config.get<boolean>("inlayHints.types", true),
+            parameters: config.get<boolean>("inlayHints.parameters", true),
+            closures: config.get<boolean>("inlayHints.closures", true)
+        },
+        projects: [
+            ...folders.map(folder => ({ folder: folder.uri.fsPath, arguments: compilerArguments(compilerPath, folder) })),
+            { folder: "", arguments: compilerArguments(compilerPath, undefined) }
+        ]
+    };
+}
+
+function includePath(compilerPath: string | undefined): string | undefined {
     const configured = vscode.workspace.getConfiguration("zircon").get<string>("includePath");
     if (configured) return configured;
+    if (!compilerPath) return undefined;
     const candidate = path.resolve(path.dirname(compilerPath), "..", "include");
     return fs.existsSync(candidate) ? candidate : undefined;
 }
@@ -126,8 +172,8 @@ function extraIncludePaths(folder: vscode.WorkspaceFolder | undefined): string[]
     return configured.filter(Boolean).map(entry => path.resolve(folder?.uri.fsPath || "", entry));
 }
 
-function includePaths(compilerPath: string, folder: vscode.WorkspaceFolder | undefined): string[] {
-    const standard = includePath(compilerPath);
+function includePaths(compilerPath: string | undefined, folder: vscode.WorkspaceFolder | undefined): string[] {
+    const standard = compilerPath && includePath(compilerPath);
     return [...extraIncludePaths(folder), ...(standard ? [standard] : [])];
 }
 
@@ -140,7 +186,7 @@ function includeSearchDirectories(documentPath: string, compilerPath: string | u
     return directories;
 }
 
-function compilerArguments(compilerPath: string, folder: vscode.WorkspaceFolder | undefined): string[] {
+function compilerArguments(compilerPath: string | undefined, folder: vscode.WorkspaceFolder | undefined): string[] {
     const config = vscode.workspace.getConfiguration("zircon", folder?.uri);
     const args: string[] = [];
     const target = config.get<string>("target")?.trim();
@@ -187,7 +233,7 @@ function resolveInclude(name: string, directories: string[]): string | undefined
 function findIncludePaths(source: string): Array<{ name: string; start: number; end: number }> {
     const code = maskNonCode(source);
     const results: Array<{ name: string; start: number; end: number }> = [];
-    const directive = /#\[\s*include\b/g;
+    const directive = /#\[\s*(?:include|embed)\b/g;
     let match: RegExpExecArray | null;
 
     while ((match = directive.exec(code)) !== null) {
@@ -972,6 +1018,21 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     });
 
+    const server = new AnalyzerServer(context.globalStorageUri.fsPath, diagnostics, output, () => {
+        for (const document of vscode.workspace.textDocuments) checkDocument(document);
+    });
+    context.subscriptions.push(server);
+    const features = new LanguageFeatures(server, selector, { hover: wordHover, completions: contextCompletions, actions: importActions }, context.extensionPath);
+    context.subscriptions.push(features);
+
+    function configureServer(force = false): boolean {
+        const compiler = findCompiler(vscode.workspace.workspaceFolders?.[0]);
+        const executable = findServer(compiler, context.extensionPath);
+        server.configure(executable, serverOptions(compiler), force);
+        watchFolders();
+        return executable !== undefined;
+    }
+
     function invalidateDefinitionIndex(): void {
         definitionIndexRevision++;
         definitionIndex = undefined;
@@ -1308,12 +1369,25 @@ export function activate(context: vscode.ExtensionContext): void {
         return `${block.header} {\n${items.slice(0, 24).map(member => `    ${member.text}`).join(",\n")}${items.length > 24 ? ",\n    ..." : ""}\n}`;
     }
 
-    context.subscriptions.push(vscode.languages.registerHoverProvider(selector, {
+    function describe(document: vscode.TextDocument, range: vscode.Range): string | undefined {
+        const word = document.getText(range);
+        const attribute = range.start.character > 0 && document.lineAt(range.start.line).text[range.start.character - 1] === "@";
+        return documentation(attribute ? ATTRIBUTE_DOCS : HOVER_MAP, word);
+    }
+
+    function wordHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
+        const range = document.getWordRangeAtPosition(position);
+        if (!range || maskNonCode(document.getText())[document.offsetAt(range.start)] === " ") return undefined;
+        const description = describe(document, range) || documentation(KEYWORD_DOCS, document.getText(range));
+        return description ? new vscode.Hover(new vscode.MarkdownString(description), range) : undefined;
+    }
+
+    features.fallback("hoverProvider", () => vscode.languages.registerHoverProvider(selector, {
         async provideHover(document, position) {
             const range = document.getWordRangeAtPosition(position);
             if (!range) return undefined;
             const word = document.getText(range);
-            const description = HOVER_MAP[word];
+            const description = describe(document, range);
             if (description) return new vscode.Hover(new vscode.MarkdownString(description), range);
 
             const semantic = await contextAt(document, position);
@@ -1371,11 +1445,12 @@ export function activate(context: vscode.ExtensionContext): void {
                 return new vscode.Hover(markdown, range);
             }
 
-            return KEYWORD_DOCS[word] ? new vscode.Hover(new vscode.MarkdownString(KEYWORD_DOCS[word]), range) : undefined;
+            const keyword = documentation(KEYWORD_DOCS, word);
+            return keyword ? new vscode.Hover(new vscode.MarkdownString(keyword), range) : undefined;
         }
     }));
 
-    context.subscriptions.push(vscode.languages.registerSignatureHelpProvider(selector, {
+    features.fallback("signatureHelpProvider", () => vscode.languages.registerSignatureHelpProvider(selector, {
         async provideSignatureHelp(document, position) {
             const call = findActiveCall(document.getText(), document.offsetAt(position));
             if (!call) return undefined;
@@ -1396,7 +1471,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     }, "(", ","));
 
-    context.subscriptions.push(vscode.languages.registerDefinitionProvider(selector, {
+    features.fallback("definitionProvider", () => vscode.languages.registerDefinitionProvider(selector, {
         async provideDefinition(document, position) {
             const wordRange = document.getWordRangeAtPosition(position);
             if (!wordRange) return undefined;
@@ -1438,15 +1513,29 @@ export function activate(context: vscode.ExtensionContext): void {
         return item;
     }
 
-    context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
-        async provideCompletionItems(document, position) {
-            const before = maskNonCode(document.getText().slice(0, document.offsetAt(position)));
-            const using = /\buse\s+((?:[A-Za-z_][A-Za-z0-9_]*::)*)(?:\{[^{};]*)?[A-Za-z0-9_]*$/.exec(before);
+    function contextCompletions(document: vscode.TextDocument, position: vscode.Position): vscode.CompletionItem[] | undefined {
+        const before = maskNonCode(document.getText().slice(0, document.offsetAt(position)));
+        const using = /\buse\s+((?:[A-Za-z_][A-Za-z0-9_]*::)*)(?:\{[^{};]*)?[A-Za-z0-9_]*$/.exec(before);
 
-            if (using) {
-                const folder = vscode.workspace.getWorkspaceFolder(document.uri);
-                return moduleCompletions(using[1].split("::").filter(Boolean), includeSearchDirectories(document.uri.fsPath, findCompiler(folder), folder));
-            }
+        if (using) {
+            const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+            return moduleCompletions(using[1].split("::").filter(Boolean), includeSearchDirectories(document.uri.fsPath, findCompiler(folder), folder));
+        }
+
+        if (!/@[A-Za-z0-9_]*$/.test(before)) return undefined;
+
+        return Object.entries(ATTRIBUTE_DOCS).map(([label, documentation]) => {
+            const item = new vscode.CompletionItem(label, vscode.CompletionItemKind.Keyword);
+            item.detail = "attribute";
+            item.documentation = new vscode.MarkdownString(documentation);
+            return item;
+        });
+    }
+
+    features.fallback("completionProvider", () => vscode.languages.registerCompletionItemProvider(selector, {
+        async provideCompletionItems(document, position) {
+            const special = contextCompletions(document, position);
+            if (special) return special;
 
             const semantic = await contextAt(document, position);
             const access = accessAt(semantic, semantic.offset);
@@ -1511,11 +1600,11 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             return items;
         }
-    }, ".", ":", ..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".split("")));
+    }, ".", ":", "@", ..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".split("")));
 
     const tokenLegend = new vscode.SemanticTokensLegend(["class", "struct", "enum", "type", "typeParameter"], []);
 
-    context.subscriptions.push(vscode.languages.registerDocumentSemanticTokensProvider(selector, {
+    features.fallback("semanticTokensProvider", () => vscode.languages.registerDocumentSemanticTokensProvider(selector, {
         async provideDocumentSemanticTokens(document) {
             await getDefinitionIndex();
             const source = document.getText();
@@ -1577,30 +1666,32 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     }));
 
-    context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
-        provideCodeActions(document, _range, actions) {
-            const results: vscode.CodeAction[] = [];
+    function importActions(document: vscode.TextDocument, reported: readonly vscode.Diagnostic[]): vscode.CodeAction[] {
+        const results: vscode.CodeAction[] = [];
 
-            for (const diagnostic of actions.diagnostics) {
-                const suggestion = /add '(use [A-Za-z0-9_:]+;)'/.exec(diagnostic.message);
-                if (!suggestion) continue;
-                const source = document.getText();
-                const existing = /^(?:pub\s+)?use\s/m.exec(maskNonCode(source));
-                const license = /^\s*\/\*[\s\S]*?\*\/\s*/.exec(source);
-                const offset = existing ? existing.index : license ? license[0].length : 0;
-                const action = new vscode.CodeAction(`Add '${suggestion[1]}'`, vscode.CodeActionKind.QuickFix);
-                action.edit = new vscode.WorkspaceEdit();
-                action.edit.insert(document.uri, document.positionAt(offset), `${suggestion[1]}\n${existing ? "" : "\n"}`);
-                action.diagnostics = [diagnostic];
-                action.isPreferred = true;
-                results.push(action);
-            }
-
-            return results;
+        for (const diagnostic of reported) {
+            const suggestion = /add '(use [A-Za-z0-9_:]+;)'/.exec(diagnostic.message);
+            if (!suggestion) continue;
+            const source = document.getText();
+            const existing = /^(?:pub\s+)?use\s/m.exec(maskNonCode(source));
+            const license = /^\s*\/\*[\s\S]*?\*\/\s*/.exec(source);
+            const offset = existing ? existing.index : license ? license[0].length : 0;
+            const action = new vscode.CodeAction(`Add '${suggestion[1]}'`, vscode.CodeActionKind.QuickFix);
+            action.edit = new vscode.WorkspaceEdit();
+            action.edit.insert(document.uri, document.positionAt(offset), `${suggestion[1]}\n${existing ? "" : "\n"}`);
+            action.diagnostics = [diagnostic];
+            action.isPreferred = true;
+            results.push(action);
         }
+
+        return results;
+    }
+
+    features.fallback("codeActionProvider", () => vscode.languages.registerCodeActionsProvider(selector, {
+        provideCodeActions: (document, _range, actions) => importActions(document, actions.diagnostics)
     }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }));
 
-    context.subscriptions.push(vscode.languages.registerDocumentSymbolProvider(selector, {
+    features.fallback("documentSymbolProvider", () => vscode.languages.registerDocumentSymbolProvider(selector, {
         provideDocumentSymbols(document) {
             const structure = indexStructure(document.uri, document.getText());
 
@@ -1705,6 +1796,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 match[4] === "Warning" ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Error
             );
             diagnostic.source = "zirconc";
+            if (/^(?:This constructor of )?'[^']+' is deprecated[.:]/.test(message)) diagnostic.tags = [vscode.DiagnosticTag.Deprecated];
             result.push(diagnostic);
             previous = diagnostic;
         }
@@ -1742,7 +1834,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     function checkDocument(document: vscode.TextDocument): void {
-        if (document.languageId !== "zircon" || document.uri.scheme !== "file") return;
+        if (server.active || document.languageId !== "zircon" || document.uri.scheme !== "file") return;
         const uri = document.uri.toString();
         const generation = (generations.get(uri) || 0) + 1;
         generations.set(uri, generation);
@@ -1770,7 +1862,7 @@ export function activate(context: vscode.ExtensionContext): void {
         args.push(...compilerArguments(compiler, folder));
         const cwd = folder?.uri.fsPath || path.dirname(document.uri.fsPath);
         execFile(compiler, args, { cwd, timeout: 15000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-            if (generations.get(uri) !== generation) return;
+            if (server.active || generations.get(uri) !== generation) return;
             if (error && error.killed) {
                 reportCompilerIssue("compiler-timeout", "The Zircon compiler did not finish within 15 seconds.");
                 return;
@@ -1844,6 +1936,11 @@ export function activate(context: vscode.ExtensionContext): void {
         await vscode.tasks.executeTask(task);
     }));
 
+    context.subscriptions.push(vscode.commands.registerCommand("zircon.restartServer", () => {
+        if (!configureServer(true)) void vscode.window.showErrorMessage("The Zircon analyzer (zircon-analyzer.exe) was not found. Run 'npm run build-server' in the folder of the extension or set Zircon: Server Path.");
+        for (const document of vscode.workspace.textDocuments) checkDocument(document);
+    }));
+
     context.subscriptions.push(
         vscode.workspace.onDidOpenTextDocument(document => checkDocument(document)),
         vscode.workspace.onDidSaveTextDocument(document => {
@@ -1858,41 +1955,123 @@ export function activate(context: vscode.ExtensionContext): void {
             clearTimeout(timers.get(uri));
             timers.delete(uri);
             generations.set(uri, (generations.get(uri) || 0) + 1);
-            diagnostics.delete(document.uri);
+            if (!server.active) diagnostics.delete(document.uri);
         }),
         vscode.workspace.onDidChangeConfiguration(event => {
-            const settings = ["compilerPath", "includePath", "includePaths", "target", "defines", "arguments"];
+            const settings = ["compilerPath", "serverPath", "includePath", "includePaths", "target", "defines", "arguments", "inlayHints"];
 
             if (settings.some(setting => event.affectsConfiguration(`zircon.${setting}`))) {
                 invalidateDefinitionIndex();
                 contentsSupported = true;
+                configureServer();
                 for (const document of vscode.workspace.textDocuments) checkDocument(document);
             }
         }),
-        vscode.workspace.onDidChangeWorkspaceFolders(invalidateDefinitionIndex)
+        vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            invalidateDefinitionIndex();
+            configureServer();
+            for (const document of vscode.workspace.textDocuments) checkDocument(document);
+        })
     );
 
-    const workspaceWatcher = vscode.workspace.createFileSystemWatcher("**/*.zir");
-    context.subscriptions.push(
-        workspaceWatcher,
-        workspaceWatcher.onDidCreate(invalidateDefinitionIndex),
-        workspaceWatcher.onDidChange(invalidateDefinitionIndex),
-        workspaceWatcher.onDidDelete(invalidateDefinitionIndex)
-    );
+    const folderWatchers = new Map<string, vscode.Disposable>();
 
-    const compiler = findCompiler();
-    const includeDirectory = compiler && includePath(compiler);
-    if (includeDirectory) {
-        const includeWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(includeDirectory), "**/*.zir"));
-        context.subscriptions.push(
-            includeWatcher,
-            includeWatcher.onDidCreate(invalidateDefinitionIndex),
-            includeWatcher.onDidChange(invalidateDefinitionIndex),
-            includeWatcher.onDidDelete(invalidateDefinitionIndex)
+    function reportFile(uri: vscode.Uri, type: number): void {
+        invalidateDefinitionIndex();
+        server.fileChanged(uri, type);
+    }
+
+    function watch(pattern: vscode.GlobPattern): vscode.Disposable {
+        const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+
+        return vscode.Disposable.from(
+            watcher,
+            watcher.onDidCreate(uri => reportFile(uri, 1)),
+            watcher.onDidChange(uri => reportFile(uri, 2)),
+            watcher.onDidDelete(uri => reportFile(uri, 3))
         );
     }
 
-    void getDefinitionIndex();
+    async function reportFolder(folder: string): Promise<void> {
+        const entries = await fs.promises.readdir(folder, { withFileTypes: true }).catch(() => []);
+
+        for (const entry of entries) {
+            const file = path.join(folder, entry.name);
+            if (entry.isFile() && entry.name.endsWith(".zir")) reportFile(vscode.Uri.file(file), 1);
+            if (entry.isDirectory() && !IGNORED_FOLDER.test(file)) await reportFolder(file);
+        }
+    }
+
+    function isMissing(file: string): boolean {
+        for (const [, items] of diagnostics) {
+            if (items.some(item => path.basename(/^File '(.+)' not found/.exec(item.message)?.[1] || "") === path.basename(file))) return true;
+        }
+
+        return false;
+    }
+
+    function watchSubfolders(pattern: vscode.GlobPattern): vscode.Disposable {
+        const watcher = vscode.workspace.createFileSystemWatcher(pattern, false, true, false);
+        const isFolder = (uri: vscode.Uri) => !path.extname(uri.fsPath) && !IGNORED_FOLDER.test(uri.fsPath);
+
+        return vscode.Disposable.from(
+            watcher,
+            watcher.onDidCreate(uri => { if (isFolder(uri)) void reportFolder(uri.fsPath); else if (isMissing(uri.fsPath)) reportFile(uri, 1); }),
+            watcher.onDidDelete(uri => { if (isFolder(uri)) reportFile(uri, 3); })
+        );
+    }
+
+    function repositoryOf(file: string): string | undefined {
+        for (let directory = path.dirname(file); ; directory = path.dirname(directory)) {
+            if (fs.existsSync(path.join(directory, ".git"))) return directory;
+            if (directory === path.dirname(directory)) return undefined;
+        }
+    }
+
+    function watchFolders(): void {
+        const folders = vscode.workspace.workspaceFolders || [];
+        const wanted = new Map<string, [string, string]>();
+
+        const add = (directory: string, pattern: string) => {
+            if (!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(directory))) wanted.set(directory + "|" + pattern, [directory, pattern]);
+        };
+
+        for (const folder of [undefined, ...folders]) {
+            const compiler = findCompiler(folder);
+            for (const directory of includePaths(compiler, folder)) add(directory, "**/*.zir");
+        }
+
+        for (const document of vscode.workspace.textDocuments) {
+            if (document.languageId !== "zircon" || document.uri.scheme !== "file") continue;
+            const repository = repositoryOf(document.uri.fsPath);
+            add(repository || path.dirname(document.uri.fsPath), repository ? "**/*.zir" : "*.zir");
+        }
+
+        for (const [key, watcher] of folderWatchers) {
+            if (wanted.has(key)) continue;
+            watcher.dispose();
+            folderWatchers.delete(key);
+        }
+
+        for (const [key, [directory, pattern]] of wanted) {
+            if (folderWatchers.has(key)) continue;
+            const base = vscode.Uri.file(directory);
+            const watcher = watch(new vscode.RelativePattern(base, pattern));
+            folderWatchers.set(key, pattern === "*.zir" ? watcher : vscode.Disposable.from(watcher, watchSubfolders(new vscode.RelativePattern(base, "**"))));
+        }
+    }
+
+    context.subscriptions.push(
+        watch("**/*.zir"),
+        watchSubfolders("**"),
+        vscode.workspace.onDidOpenTextDocument(watchFolders),
+        vscode.workspace.onDidCloseTextDocument(watchFolders),
+        { dispose: () => folderWatchers.forEach(watcher => watcher.dispose()) }
+    );
+
+    configureServer();
+
+    if (!server.active) void getDefinitionIndex();
     for (const document of vscode.workspace.textDocuments) checkDocument(document);
 }
 

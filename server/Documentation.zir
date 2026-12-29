@@ -1,0 +1,269 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use server::Syntax::{Definition, IndentationAt, IsNameByte, NameOf};
+use server::View::TextOf;
+use src::AST::*;
+use src::Source::{SourceFile, Sources};
+
+const MEMBER_LIMIT: usize = 12;
+const LONGEST_VALUE: usize = 160;
+
+fn IsRule(line: &String) -> bool {
+    !line.Empty() && line.AsBytes().Iter().All(|byte| *byte == b'-' || *byte == b'=' || *byte == b'*' || *byte == b'/' || *byte == b'#')
+}
+
+fn CommentLines(text: &String) -> Vector<String> {
+    let mut lines = Vector<String>();
+    let block = text.StartsWith("/*");
+
+    for line in text.Split('\n') {
+        let mut line = line.Strip();
+
+        if block {
+            if line.StartsWith("/*") { line = line.SubString(2); }
+            while line.StartsWith('*') && !line.StartsWith("*/") { line = line.SubString(1); }
+            if line.EndsWith("*/") { line = line.SubString(0, line.Length() - 2); }
+            while line.EndsWith('*') { line = line.SubString(0, line.Length() - 1); }
+        } else {
+            while line.StartsWith('/') { line = line.SubString(1); }
+            if line.StartsWith('!') { line = line.SubString(1); }
+        }
+
+        if line.StartsWith(' ') { line = line.SubString(1); }
+        lines.PushBack(if IsRule(&line) { String() } else { line });
+    }
+
+    lines
+}
+
+fn TrimmedLength(text: &String) -> usize {
+    let mut length = text.Length();
+    while length > 0 && (text[length - 1] == b' ' || text[length - 1] == b'\t' || text[length - 1] == b'\r') { length -= 1; }
+    length
+}
+
+fn BlockStart(file: &SourceFile, end: usize) -> Option<usize> {
+    let mut start = end - 2;
+
+    while start >= 2 {
+        start -= 1;
+        if file.text[start - 1] == b'/' && file.text[start] == b'*' { return Some(start - 1); }
+    }
+
+    None
+}
+
+pub fn DocumentationOf(declaration: &ASTDeclaration) -> String {
+    let start = if declaration.kind == ASTDeclarationKind::Parameter { return String(); } else { declaration.extent };
+    let Some(file) = Sources().File(start.file) else { return String(); };
+    let line = file.Line(start.start);
+    if file.LineStart(line) as usize + IndentationAt(file, start.start).Length() != start.start as usize { return String(); }
+    CommentAbove(file, line)
+}
+
+pub fn CommentAbove(file: &SourceFile, mut line: usize) -> String {
+    let mut blocks = Vector<Vector<String>>();
+
+    while line > 0 {
+        let text = file.LineText(line - 1).Strip();
+
+        if text.StartsWith("//") {
+            blocks.PushBack(CommentLines(&text));
+            line -= 1;
+        } else if text.EndsWith("*/") && blocks.Empty() {
+            let end = file.LineStart(line - 1) as usize + TrimmedLength(&file.LineText(line - 1));
+            let Some(first) = BlockStart(file, end) else { break; };
+            if first != 0 && !file.LineText(file.Line(first as u32)).Strip().StartsWith("/*") { break; }
+            let comment = file.Cut(first, end - first);
+            if file.LineText(0).Strip().StartsWith("/*") && file.Line(first as u32) == 0 && (comment.Contains("Copyright") || comment.Contains("License")) { break; }
+            blocks.PushBack(CommentLines(&comment));
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let mut lines = Vector<String>();
+    while let Some(block) = blocks.PopBack() { for text in block { lines.PushBack(text.Copy()); } }
+    lines.Join("\n").Strip()
+}
+
+fn Dedented(file: &SourceFile, start: u32, end: u32) -> String {
+    let text = file.Cut(start as usize, (end - start) as usize).Strip();
+    let indentation = IndentationAt(file, start);
+    let mut lines = Vector<String>();
+    for line in text.Split('\n') { lines.PushBack((if line.StartsWith(&indentation) { line.SubString(indentation.Length()) } else { line.Copy() }).Replace("\r", "")); }
+    lines.Join("\n")
+}
+
+fn HeaderEnd(file: &SourceFile, mut offset: u32, limit: u32) -> u32 {
+    while offset < limit && file.text[offset as usize] != b'{' { offset += 1; }
+    offset
+}
+
+fn FunctionText(function: &ASTFunctionDeclaration, owner: Option<&ASTDeclaration>) -> String {
+    let file = Sources().File(function.span.file).Unwrap();
+    let mut end = function.extent.end;
+
+    if let Some(body) = function.body {
+        if body.span.start > function.name_span.start { end = body.span.start; } else { end = file.LineStart(file.Line(function.name_span.start)) + file.LineText(file.Line(function.name_span.start)).Length() as u32; }
+    }
+
+    let mut text = Dedented(file, function.span.start, end);
+    while text.EndsWith(';') || text.EndsWith('{') || text.EndsWith(' ') { text = text.SubString(0, text.Length() - 1); }
+    if owner.IsNone() || owner.Unwrap().kind != ASTDeclarationKind::Extern { return text; }
+    let linkage = "extern \"" + NameOf(owner.Unwrap()) + "\" ";
+    let unsafe_text = if function._unsafe && !text.StartsWith("unsafe ") { "unsafe " } else { "" };
+    (if function.exported { "pub " } else { "" }) + unsafe_text + linkage + text
+}
+
+pub fn HeaderText(declaration: &ASTDeclaration) -> String {
+    let file = Sources().File(declaration.span.file).Unwrap();
+    let text = Dedented(file, declaration.span.start, HeaderEnd(file, declaration.name_span.end, declaration.extent.end));
+    if declaration.exported && !text.StartsWith("pub ") { "pub " + text } else { text }
+}
+
+fn MemberBlock(members: Vector<String>, separator: &str) -> String {
+    if members.Empty() { return " {}".ToString(); }
+    let mut result = " {".ToString();
+
+    for i in 0..members.Length() {
+        if i == MEMBER_LIMIT {
+            result += "\n    // ... " + (members.Length() - i).ToString() + " more";
+            break;
+        }
+
+        result += "\n    " + members[i].Replace("\n", "\n    ") + (if members[i].EndsWith("}") && separator == ";" { "" } else if i + 1 < members.Length() || separator == ";" { separator } else { "" });
+    }
+
+    result + "\n}"
+}
+
+fn FieldText(field: &ASTFieldDeclaration, known: &String) -> String {
+    let mut text = (if field.public { "pub " } else { "" }) + field.name;
+    if let Some(_type) = field._type { text += ": " + TextOf(_type.span); } else if !known.Empty() { text += ": " + known; }
+
+    if let Some(initializer) = field.initializer {
+        let value = TextOf(initializer.span);
+        if value.Length() <= LONGEST_VALUE && !value.Contains('\n') { text += " = " + value; }
+    }
+
+    text
+}
+
+fn MemberTexts(declaration: &ASTDeclaration) -> Vector<String> {
+    let mut members = Vector<String>();
+
+    match declaration.kind {
+        ASTDeclarationKind::Structure => { for field in (declaration as &ASTStructureDeclaration).fields { members.PushBack(FieldText(field, &String())); } },
+        ASTDeclarationKind::Enumeration => { for member in (declaration as &ASTEnumerationDeclaration).members { members.PushBack(TextOf(member.extent)); } },
+        ASTDeclarationKind::Variant => { for member in (declaration as &ASTVariantDeclaration).members { members.PushBack(TextOf(member.extent)); } },
+        ASTDeclarationKind::Protocol => {
+            for associated in (declaration as &ASTProtocolDeclaration).associated { members.PushBack("type " + associated.name); }
+            for method in (declaration as &ASTProtocolDeclaration).methods { members.PushBack(FunctionText(method, None) + (if method.body.IsSome() { " { ... }" } else { "" })); }
+        },
+        _ => {}
+    }
+
+    members
+}
+
+fn ValueText(declaration: &ASTDeclaration, end: u32) -> String {
+    let file = Sources().File(declaration.span.file).Unwrap();
+    let mut text = Dedented(file, declaration.span.start, end);
+    while text.EndsWith(';') { text = text.SubString(0, text.Length() - 1); }
+    if declaration.exported && !text.StartsWith("pub ") { text = "pub " + text; }
+    if text.Length() <= LONGEST_VALUE { return text; }
+    let Some(assign) = text.Find('=') else { return text; };
+    text.SubString(0, assign) + "= ..."
+}
+
+fn ParameterText(declaration: &ASTDeclaration, index: usize) -> String {
+    let name = &declaration.type_spans[index].0;
+    let mut bounds = Vector<String>();
+
+    let own = match declaration.kind {
+        ASTDeclarationKind::Function => &(declaration as &ASTFunctionDeclaration).bounds,
+        ASTDeclarationKind::Class => &(declaration as &ASTClassDeclaration).bounds,
+        ASTDeclarationKind::Structure => &(declaration as &ASTStructureDeclaration).bounds,
+        ASTDeclarationKind::Variant => &(declaration as &ASTVariantDeclaration).bounds,
+        ASTDeclarationKind::Extend => &(declaration as &ASTExtendDeclaration).bounds,
+        _ => { return name.Copy(); }
+    };
+
+    if index < own.Length() { for bound in own[index] { bounds.PushBack(bound.ToString()); } }
+
+    let conditions = match declaration.kind {
+        ASTDeclarationKind::Class => &(declaration as &ASTClassDeclaration).conditions,
+        ASTDeclarationKind::Structure => &(declaration as &ASTStructureDeclaration).conditions,
+        ASTDeclarationKind::Variant => &(declaration as &ASTVariantDeclaration).conditions,
+        ASTDeclarationKind::Function => &(declaration as &ASTFunctionDeclaration).where_clauses,
+        _ => { return if bounds.Empty() { name.Copy() } else { name + ": " + bounds.Join(" + ") }; }
+    };
+
+    for condition in conditions {
+        if condition.0.ToString() != name { continue; }
+        for bound in condition.1 { bounds.PushBack(bound.ToString()); }
+    }
+
+    if bounds.Empty() { name.Copy() } else { name + ": " + bounds.Join(" + ") }
+}
+
+pub fn DeclarationText(definition: &Definition, known: &String) -> String {
+    let declaration = definition.declaration;
+    if let Some(index) = definition.parameter { return ParameterText(declaration, index); }
+    if let Some(field) = definition.field { return field.name + ": " + TextOf(field._type.span); }
+
+    match declaration.kind {
+        ASTDeclarationKind::Function => FunctionText(declaration as &ASTFunctionDeclaration, definition.owner),
+        ASTDeclarationKind::Class => HeaderText(declaration),
+        ASTDeclarationKind::Structure => HeaderText(declaration) + MemberBlock(MemberTexts(declaration), ","),
+        ASTDeclarationKind::Enumeration | ASTDeclarationKind::Variant => HeaderText(declaration) + MemberBlock(MemberTexts(declaration), ","),
+        ASTDeclarationKind::Protocol => HeaderText(declaration) + MemberBlock(MemberTexts(declaration), ";"),
+        ASTDeclarationKind::Field => FieldText(declaration as &ASTFieldDeclaration, known),
+        ASTDeclarationKind::Constant => ValueText(declaration, declaration.extent.end),
+        ASTDeclarationKind::Static => ValueText(declaration, (declaration as &ASTStaticDeclaration)._type.span.end),
+        ASTDeclarationKind::Type => ValueText(declaration, declaration.extent.end),
+        ASTDeclarationKind::Parameter => (if (declaration as &ASTParameterDeclaration).mutable { "mut " } else { "" }) + NameOf(declaration) + ": " + known,
+        _ => TextOf(declaration.extent)
+    }
+}
+
+pub fn OwnerText(owner: &ASTDeclaration) -> String {
+    if owner.kind == ASTDeclarationKind::Extend {
+        let _extend = owner as &ASTExtendDeclaration;
+        let mut text = "extend ".ToString();
+        if !owner.type_spans.Empty() { text += "<" + ParameterNames(owner) + "> "; }
+        text += TextOf(_extend._type.span);
+
+        for i in 0.._extend.protocols.Length() { text += (if i == 0 { ": " } else { ", " }) + _extend.protocols[i].ToString(); }
+        return text;
+    }
+
+    let name = NameOf(owner);
+    if owner.type_spans.Empty() || owner.kind == ASTDeclarationKind::Function { name } else { name + "<" + ParameterNames(owner) + ">" }
+}
+
+fn ParameterNames(declaration: &ASTDeclaration) -> String {
+    let mut names = Vector<String>();
+    for parameter in declaration.type_spans { names.PushBack(parameter.0.Copy()); }
+    names.Join(", ")
+}
+
+pub fn IsName(text: &String) -> bool {
+    !text.Empty() && !text[0].IsAsciiDigit() && text.AsBytes().Iter().All(|byte| IsNameByte(*byte))
+}

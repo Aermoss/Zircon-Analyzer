@@ -1,0 +1,211 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use server::Imports::ConditionalRanges;
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Token::{Token, TokenType};
+
+pub class ImportEdit {
+    pub start: u32,
+    pub end: u32,
+    pub text: String;
+
+    ImportEdit(&mut this, start: u32, end: u32, text: String) {
+        (this.start, this.end, this.text) = (start, end, text);
+    }
+}
+
+class ImportName {
+    pub start: u32,
+    pub end: u32,
+    pub text: String;
+
+    ImportName(&mut this, span: SourceSpan, end: u32) {
+        (this.start, this.end) = (span.start, end);
+        this.text = Sources().File(span.file).Unwrap().Cut(span.start as usize, (end - span.start) as usize);
+    }
+}
+
+class ImportLine {
+    pub start: u32,
+    pub end: u32 = 0,
+    pub module = String(),
+    pub names = Vector<ImportName>(),
+    pub braces = false,
+    pub open: u32 = 0,
+    pub public: bool;
+
+    ImportLine(&mut this, start: u32, public: bool) {
+        (this.start, this.public) = (start, public);
+    }
+
+    pub fn Key(&this) -> String {
+        if this.names.Length() != 1 || this.braces { return this.module.Copy(); }
+        if this.module.Empty() { this.names[0].text.Copy() } else { this.module + "::" + this.names[0].text }
+    }
+
+    pub fn Root(&this) -> String {
+        let key = this.Key();
+        if key.Empty() { return key; }
+        key.Split("::")[0].Copy()
+    }
+}
+
+pub class ImportPlan {
+    lines = Vector<ImportLine>(),
+    conditional = Vector<(u32, u32)>(),
+    first: u32 = 0,
+    line_end: String;
+
+    ImportPlan(&mut this, tokens: &Vector<Token>, file: u32) {
+        let source = Sources().File(file).Unwrap();
+        this.line_end = if source.text.Contains("\r\n") { "\r\n".ToString() } else { "\n".ToString() };
+        if source.text.Contains("#[if") { this.conditional = ConditionalRanges(file); }
+        let mut depth: usize = 0;
+        let mut started = false;
+        let mut i: usize = 0;
+
+        while i < tokens.Length() {
+            let token = tokens[i];
+
+            if token.span.file == file && !started {
+                this.first = this.Beginning(source, token.span.start);
+                started = true;
+            }
+
+            match token._type {
+                TokenType::LeftBrace => { depth += 1; },
+                TokenType::RightBrace => { if depth > 0 { depth -= 1; } },
+                TokenType::Use if depth == 0 && token.span.file == file && this.ConditionAt(token.span.start).IsNone() => {
+                    let public = i > 0 && tokens[i - 1]._type == TokenType::Public;
+                    let line = ImportLine(if public { tokens[i - 1].span.start } else { token.span.start }, public);
+                    i = this.Read(tokens, i + 1, line);
+                    continue;
+                },
+                _ => {}
+            }
+
+            i += 1;
+        }
+    }
+
+    fn ConditionAt(&this, offset: u32) -> Option<u32> {
+        for range in this.conditional { if range.0 <= offset && offset < range.1 { return Some(range.0); } }
+        None
+    }
+
+    fn Beginning(&this, source: &SourceFile, offset: u32) -> u32 {
+        let start = this.ConditionAt(offset).UnwrapOr(offset);
+        let mut line = source.Line(start);
+        if !source.LineText(line).StartsWith("#[if") && source.LineStart(line) != start { return start; }
+
+        while line > 0 {
+            let above = source.LineText(line - 1).Strip();
+
+            if above.EndsWith("*/") {
+                let mut opening = line - 1;
+                while opening > 0 && !source.LineText(opening).Contains("/*") { opening -= 1; }
+                line = opening;
+            } else if above.StartsWith("//") {
+                line -= 1;
+            } else {
+                break;
+            }
+        }
+
+        source.LineStart(line)
+    }
+
+    fn After(span: SourceSpan) -> u32 {
+        let source = Sources().File(span.file).Unwrap();
+        let line = source.Line(span.end);
+        let text = source.LineText(line);
+        if text.SubString((span.end - source.LineStart(line)) as usize).Strip().StartsWith("//") { source.LineStart(line) + text.Length() as u32 } else { span.end }
+    }
+
+    fn Read(&mut this, tokens: &Vector<Token>, mut i: usize, mut line: ImportLine) -> usize {
+        while i + 1 < tokens.Length() && tokens[i]._type == TokenType::Identifier && tokens[i + 1]._type == TokenType::DoubleColon {
+            if !line.module.Empty() { line.module += "::"; }
+            line.module += tokens[i].Text();
+            i += 2;
+        }
+
+        if i < tokens.Length() && tokens[i]._type == TokenType::LeftBrace {
+            line.braces = true;
+            i += 1;
+        }
+
+        let mut depth: usize = 0;
+        let mut start = i;
+
+        while i < tokens.Length() && tokens[i]._type != TokenType::Semicolon && tokens[i]._type != TokenType::EndOfFile && tokens[i]._type != TokenType::Use {
+            match tokens[i]._type {
+                TokenType::LeftBrace => { depth += 1; },
+                TokenType::RightBrace if depth == 0 => {
+                    if i > start { line.names.PushBack(ImportName(tokens[start].span, tokens[i - 1].span.end)); }
+                    line.open = tokens[i].span.start;
+                    start = i + 1;
+                },
+                TokenType::RightBrace => { depth -= 1; },
+                TokenType::Comma if depth == 0 => {
+                    if i > start { line.names.PushBack(ImportName(tokens[start].span, tokens[i - 1].span.end)); }
+                    start = i + 1;
+                },
+                _ => {}
+            }
+
+            i += 1;
+        }
+
+        if i >= tokens.Length() || tokens[i]._type != TokenType::Semicolon { return i; }
+        if i > start { line.names.PushBack(ImportName(tokens[start].span, tokens[i - 1].span.end)); }
+        line.end = ImportPlan::After(tokens[i].span);
+        this.lines.PushBack(line);
+        i + 1
+    }
+
+    pub fn Edit(&this, module: &String, name: &String) -> ImportEdit {
+        for line in this.lines {
+            if line.module != module || line.public || line.names.Empty() || line.names[0].text == "*" { continue; }
+
+            if !line.braces {
+                let &known = line.names[0];
+                return ImportEdit(known.start, known.end, if known.text < name { "{" + known.text + ", " + name + "}" } else { "{" + name + ", " + known.text + "}" });
+            }
+
+            for known in line.names { if name < &known.text { return ImportEdit(known.start, known.start, name + ", "); } }
+            let last = line.names.Back().Unwrap().end;
+            return ImportEdit(last, last, ", " + name);
+        }
+
+        let key = module + "::" + name;
+        let text = "use " + key + ";";
+        let root = module.Split("::")[0].Copy();
+        let mut last: Option<u32> = None;
+
+        for line in this.lines {
+            if line.Root() != root || line.public { continue; }
+            if key < line.Key() { return ImportEdit(line.start, line.start, text + this.line_end); }
+            last = Some(line.end);
+        }
+
+        if let Some(last) = last { return ImportEdit(last, last, this.line_end + text); }
+        if this.lines.Empty() { return ImportEdit(this.first, this.first, text + this.line_end + this.line_end); }
+        if root == "std" { return ImportEdit(this.lines[0].start, this.lines[0].start, text + this.line_end); }
+        let end = this.lines.Back().Unwrap().end;
+        ImportEdit(end, end, this.line_end + text)
+    }
+}

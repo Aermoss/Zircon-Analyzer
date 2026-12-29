@@ -47,7 +47,7 @@
                     },
                     "patterns": [
                         { "include": "#comments" },
-                        { "name": "keyword.control.directive.zircon", "match": "\\b(if|elif|else|endif|include|error|warning)\\b" },
+                        { "name": "keyword.control.directive.zircon", "match": "\\b(if|elif|else|endif|include|define|embed|error|warning)\\b" },
                         { "include": "#constants" },
                         { "include": "#operators" },
                         { "include": "#numbers" },
@@ -120,10 +120,6 @@
                 {
                     "name": "keyword.other.zircon",
                     "match": "\\b(volatile|unsafe|asm|move)\\b|\\bsafe(?=\\s+fn\\b)"
-                },
-                {
-                    "name": "keyword.control.memory.zircon",
-                    "match": "\\b(new|delete)\\b"
                 },
                 {
                     "name": "variable.language.this.zircon",

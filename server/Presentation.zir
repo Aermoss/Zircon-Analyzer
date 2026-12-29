@@ -1,0 +1,251 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use server::Documentation::{DeclarationText, DocumentationOf, OwnerText};
+use server::Protocol::{Field, Object, Put, Text};
+use server::Syntax::{Definition, FindBinding, IsLibraryName, NodesAt, ShowsInstance};
+use server::View::{RangeOf, TextOf, View};
+use src::AST::*;
+use src::Index::{IsSameSpan, Reference, SemanticKind};
+use src::Source::Sources;
+
+class HoverText {
+    view: &View,
+    pub path = String(),
+    pub code = String(),
+    pub note = String(),
+    pub documentation = String();
+
+    HoverText(&mut this, view: &View) {
+        this.view = view;
+    }
+
+    pub fn Markdown(&this) -> String {
+        let mut parts = Vector<String>();
+        if !this.path.Empty() { parts.PushBack("```zircon\n" + this.path + "\n```"); }
+        if !this.code.Empty() { parts.PushBack("```zircon\n" + this.code + "\n```"); }
+        if !this.note.Empty() { parts.PushBack(this.note.Copy()); }
+        if !this.documentation.Empty() { parts.PushBack("---\n\n" + this.documentation); }
+        parts.Join("\n\n")
+    }
+
+    fn TypeName(&this, reference: &Reference) -> String {
+        this.view.index.types[reference._type as usize].name.Copy()
+    }
+
+    pub fn Describe(&mut this, reference: &Reference, others: usize) -> bool {
+        match reference.kind {
+            SemanticKind::Module => { this.DescribeModule(reference); },
+            SemanticKind::Primitive => { this.DescribePrimitive(&TextOf(reference.span)); },
+            SemanticKind::Builtin => { this.DescribeBuiltin(reference); },
+            SemanticKind::Local => { this.DescribeLocal(reference); },
+            _ => {
+                let mut target = reference.target;
+                if target.end == 0 && reference._type != 0 { target = this.view.index.types[reference._type as usize].target; }
+
+                if let Some(definition) = this.view.project.DefinitionAt(target) {
+                    this.DescribeDefinition(reference, &definition);
+                } else {
+                    this.DescribeUnknown(reference);
+                }
+            }
+        }
+
+        if others > 0 { this.code += "\n// +" + others.ToString() + (if others == 1 { " overload" } else { " overloads" }); }
+        !this.code.Empty()
+    }
+
+    fn DescribeUnknown(&mut this, reference: &Reference) {
+        if reference.text != 0 {
+            this.code = this.view.index.texts[reference.text as usize].Copy();
+        } else if reference.kind == SemanticKind::Parameter {
+            this.DescribeLocal(reference);
+        } else {
+            this.code = TextOf(reference.span);
+            if reference._type != 0 && this.TypeName(reference) != this.code { this.code += ": " + this.TypeName(reference); }
+        }
+    }
+
+    fn DescribeModule(&mut this, reference: &Reference) {
+        let name = if reference.target.end == 0 { TextOf(reference.span) } else { this.view.project.ModuleName(&Sources().File(reference.target.file).Unwrap().path) };
+        this.code = "module " + name;
+    }
+
+    fn DescribeLocal(&mut this, reference: &Reference) {
+        let mut name = TextOf(reference.span);
+        let mut prefix = if reference.kind == SemanticKind::Local { "let " } else { "" };
+
+        if let Some(unit) = this.view.project.UnitHolding(reference.target.file) {
+            let (pattern, parameter) = FindBinding(unit, reference.target);
+
+            if let Some(pattern) = pattern {
+                name = pattern.name.Copy();
+                if pattern.mutable && !pattern.reference { prefix = "let mut "; }
+            }
+
+            if let Some(parameter) = parameter { if parameter.mutable { prefix = "mut "; } }
+        }
+
+        if let Some(unit) = this.view.Syntax() {
+            let library = IsLibraryName(&this.view.project.ModuleName(&this.view.Source().path));
+            if NodesAt(unit, this.view.file, reference.span.start).Iter().Any(|node| ShowsInstance(*node, library)) { this.note = "The type in one of the instances of this generic code.".ToString(); }
+        }
+
+        this.code = prefix + name + (if reference._type == 0 { String() } else { ": " + this.TypeName(reference) });
+    }
+
+    fn DescribeDefinition(&mut this, reference: &Reference, definition: &Definition) {
+        let declaration = definition.declaration;
+
+        if declaration.kind == ASTDeclarationKind::Parameter {
+            this.DescribeLocal(reference);
+            return;
+        }
+
+        this.path = this.PathOf(definition);
+        this.code = DeclarationText(definition, if reference._type == 0 { String() } else { this.TypeName(reference) });
+        if definition.parameter.IsNone() && definition.field.IsNone() { this.Annotate(reference, declaration); }
+    }
+
+    fn PathOf(&this, definition: &Definition) -> String {
+        let declaration = definition.declaration;
+        let mut path = this.view.project.ModuleName(&Sources().File(declaration.span.file).Unwrap().path);
+        let mut owner = definition.owner;
+        if definition.parameter.IsSome() || definition.field.IsSome() { owner = Some(declaration); }
+
+        if let Some(owner) = owner {
+            if owner.kind == ASTDeclarationKind::Extern { return path; }
+            if definition.field.IsSome() { if let Some(outer) = definition.owner { path += "::" + OwnerText(outer); } }
+            path += (if owner.kind == ASTDeclarationKind::Extend { "\n" } else { "::" }) + OwnerText(owner);
+        }
+
+        path
+    }
+
+    fn Annotate(&mut this, reference: &Reference, declaration: &ASTDeclaration) {
+        if let Some(value) = this.view.index.ValueAt(declaration.name_span) {
+            let written = match declaration.kind {
+                ASTDeclarationKind::Constant => TextOf((declaration as &ASTConstantDeclaration).initializer.span),
+                _ => if let Some(initializer) = (declaration as &ASTEnumerationMember).value { TextOf(initializer.span) } else { String() }
+            };
+
+            if &written != value { this.code += " // " + value; }
+        }
+
+        if reference.kind == SemanticKind::Function && !IsSameSpan(reference.span, reference.target) && reference.text != 0 {
+            for argument in this.view.index.arguments[reference.text as usize].Split("\n") {
+                if argument.Empty() { continue; }
+                this.note += (if this.note.Empty() { "`" } else { ", `" }) + argument + "`";
+            }
+        }
+
+        if let Some(message) = declaration.deprecated.AsRef() {
+            if !this.note.Empty() { this.note += "\n\n"; }
+            this.note += "**Deprecated**" + (if message.Empty() { ".".ToString() } else { ": " + message });
+        }
+
+        this.documentation = DocumentationOf(declaration);
+    }
+
+    fn DescribePrimitive(&mut this, name: &String) {
+        this.code = name.Copy();
+        this.note = PrimitiveNote(name);
+    }
+
+    fn DescribeBuiltin(&mut this, reference: &Reference) {
+        let name = TextOf(reference.span);
+        let owner = if reference._type == 0 { String() } else { this.TypeName(reference) };
+
+        (this.code, this.note) = match name {
+            "Copy" => ("fn Copy(&this) -> " + owner, "Makes a copy of the value.".ToString()),
+            "Length" => ("fn Length(&this) -> usize".ToString(), "The number of elements.".ToString()),
+            "Data" => ("fn Data(&this) -> " + (if owner.StartsWith("&mut ") { "*mut " } else { "*" }) + ElementOf(&owner), "The address of the first element.".ToString()),
+            "size_of" => ("fn size_of<T>() -> usize".ToString(), "The size of a type or a value in bytes.".ToString()),
+            "align_of" => ("fn align_of<T>() -> usize".ToString(), "The alignment of a type or a value in bytes.".ToString()),
+            "offset_of" => ("fn offset_of<T>(field) -> usize".ToString(), "The offset of a field from the start of its type in bytes.".ToString()),
+            "type_id" => ("fn type_id<T>() -> u64".ToString(), "A number that is different for every type.".ToString()),
+            "type_name" => ("fn type_name<T>() -> &str".ToString(), "The name of a type.".ToString()),
+            "caller_location" => ("fn caller_location()".ToString(), "The place of the call, in a function marked '@track_caller' the place its caller was called from.".ToString()),
+            "volatile_read" => ("unsafe fn volatile_read(pointer: *T) -> T".ToString(), "Reads memory without letting the compiler remove or reorder the access.".ToString()),
+            "volatile_write" => ("unsafe fn volatile_write(pointer: *mut T, value: T)".ToString(), "Writes memory without letting the compiler remove or reorder the access.".ToString()),
+            "slice" => ("unsafe fn slice(pointer: *T, length: usize) -> &[T]".ToString(), "Makes a slice from a pointer and a length.".ToString()),
+            "construct" => ("unsafe fn construct(target: *mut T, arguments...)".ToString(), "Constructs a value in place, without destroying what the memory held.".ToString()),
+            "take" => ("unsafe fn take(source: *mut T) -> T".ToString(), "Moves the value out of the memory, which holds no value afterwards.".ToString()),
+            "destruct" => ("unsafe fn destruct(target: *mut T)".ToString(), "Runs the destructor of the value in place.".ToString()),
+            _ => (name + (if owner.Empty() { String() } else { ": " + owner }), String())
+        };
+    }
+}
+
+fn ElementOf(owner: &String) -> String {
+    let Some(start) = owner.Find('[') else { return "T".ToString(); };
+    if owner.EndsWith(']') { owner.SubString(start + 1, owner.Length() - start - 2) } else { "T".ToString() }
+}
+
+fn PrimitiveNote(name: &String) -> String {
+    match name {
+        "bool" => "A truth value, `true` or `false`.".ToString(),
+        "char" => "A Unicode code point, 32 bits wide.".ToString(),
+        "str" => "Text in UTF-8, always used behind a reference as `&str`.".ToString(),
+        "void" => "The type of unknown data, only used behind a pointer.".ToString(),
+        "usize" => "An unsigned integer as wide as a pointer.".ToString(),
+        "isize" => "A signed integer as wide as a pointer.".ToString(),
+        "f32" => "A 32-bit floating point number.".ToString(),
+        "f64" => "A 64-bit floating point number.".ToString(),
+        "u8" => "An 8-bit unsigned integer, from 0 to 255.".ToString(),
+        "i8" => "An 8-bit signed integer, from -128 to 127.".ToString(),
+        "u16" => "A 16-bit unsigned integer, from 0 to 65535.".ToString(),
+        "i16" => "A 16-bit signed integer, from -32768 to 32767.".ToString(),
+        "u32" => "A 32-bit unsigned integer, from 0 to 4294967295.".ToString(),
+        "i32" => "A 32-bit signed integer, from -2147483648 to 2147483647.".ToString(),
+        "u64" => "A 64-bit unsigned integer, from 0 to 18446744073709551615.".ToString(),
+        "i64" => "A 64-bit signed integer, from -9223372036854775808 to 9223372036854775807.".ToString(),
+        "u128" => "A 128-bit unsigned integer.".ToString(),
+        "i128" => "A 128-bit signed integer.".ToString(),
+        _ => String()
+    }
+}
+
+fn Rank(kind: SemanticKind) -> u32 {
+    match kind {
+        SemanticKind::Function => 0,
+        SemanticKind::Type | SemanticKind::Protocol | SemanticKind::TypeParameter => 1,
+        SemanticKind::Module => 3,
+        _ => 2
+    }
+}
+
+pub fn Hover(view: &View, parameters: &Json) -> Json {
+    let Some(position) = Field(parameters, "position") else { return Json::Null; };
+    let mut references = view.At(position);
+    if references.Empty() { return Json::Null; }
+    references.SortBy(|left, right| Rank(left.kind) < Rank(right.kind));
+    let reference = references[0];
+    let mut overloads: usize = 0;
+
+    for i in 1..references.Length() {
+        if reference.kind == SemanticKind::Function && references[i].kind == SemanticKind::Function && !IsSameSpan(references[i].target, reference.target) { overloads += 1; }
+    }
+
+    let mut text = HoverText(view);
+    if !text.Describe(&reference, overloads) { return Json::Null; }
+    let mut contents = Object("kind", Text("markdown"));
+    Put(&mut contents, "value", Text(text.Markdown()));
+    let mut result = Object("contents", contents);
+    Put(&mut result, "range", RangeOf(reference.span));
+    result
+}

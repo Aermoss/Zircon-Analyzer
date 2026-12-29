@@ -1,0 +1,23 @@
+pub protocol Named {
+    fn Name(&this) -> String;
+}
+
+pub class Square: Named {
+    width: i32;
+
+    Square(&mut this, width: i32) {
+        this.width = width;
+    }
+
+    pub fn Width(&this) -> i32 {
+        this.width
+    }
+
+    pub fn Name(&this) -> String {
+        "square".ToString()
+    }
+}
+
+pub enum Color {
+    Red, Green
+}

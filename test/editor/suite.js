@@ -1,0 +1,85 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vscode = require("vscode");
+
+const TIMEOUT = 60000;
+const lines = [];
+
+function report(line) {
+    lines.push(line);
+    fs.writeFileSync(process.env.ZIRCON_REPORT, lines.join("\n"));
+}
+
+async function until(condition, description) {
+    const end = Date.now() + TIMEOUT;
+
+    while (Date.now() < end) {
+        const value = await condition();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+
+    throw new Error(`Timed out: ${description}`);
+}
+
+async function check(name, action) {
+    try {
+        await action();
+        report(`ok   ${name}`);
+    } catch (error) {
+        report(`FAIL ${name}: ${error.stack}`);
+        throw error;
+    }
+}
+
+function positionOf(document, text, offset = 0) {
+    const index = document.getText().indexOf(text);
+    assert.notEqual(index, -1, text);
+    return document.positionAt(index + offset);
+}
+
+exports.run = async () => {
+    const execute = vscode.commands.executeCommand;
+    let extension;
+    let document;
+
+    await check("the package is installed", async () => {
+        await execute("workbench.extensions.installExtension", vscode.Uri.file(process.env.ZIRCON_VSIX));
+        extension = await until(() => vscode.extensions.getExtension("bithynia.zircon-analyzer"), "the installed extension");
+        const server = path.join(extension.extensionPath, "bin", process.platform === "win32" ? "zircon-analyzer.exe" : "zircon-analyzer");
+        fs.accessSync(server, fs.constants.X_OK);
+    });
+
+    await check("the extension starts", async () => {
+        document = await vscode.workspace.openTextDocument(path.join(vscode.workspace.workspaceFolders[0].uri.fsPath, "main.zir"));
+        await vscode.window.showTextDocument(document);
+        await until(() => extension.isActive, "the activation");
+    });
+
+    await check("the server that comes with the extension answers", async () => {
+        const range = new vscode.Range(0, 0, document.lineCount, 0);
+        const hints = await until(async () => {
+            const found = await execute("vscode.executeInlayHintProvider", document.uri, range);
+            return found?.length ? found : undefined;
+        }, "inlay hints");
+        assert.ok(hints.some(hint => JSON.stringify(hint.label).includes("scale")));
+        assert.deepEqual(vscode.languages.getDiagnostics(document.uri), []);
+    });
+
+    await check("a definition is found in another file", async () => {
+        const [definition] = await execute("vscode.executeDefinitionProvider", document.uri, positionOf(document, "Twice(add", 1));
+        assert.equal(path.basename((definition.uri || definition.targetUri).fsPath), "Help.zir");
+    });
+
+    await check("errors appear while typing", async () => {
+        const edit = new vscode.WorkspaceEdit();
+        edit.insert(document.uri, positionOf(document, "    WriteLine(square"), "    missing;\n");
+        await vscode.workspace.applyEdit(edit);
+        const diagnostics = await until(() => {
+            const found = vscode.languages.getDiagnostics(document.uri);
+            return found.length ? found : undefined;
+        }, "the error");
+        assert.match(diagnostics[0].message, /missing/);
+    });
+};

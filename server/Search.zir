@@ -1,0 +1,351 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::atom::AtomicLoad32;
+use std::file::File;
+use std::map::Map;
+use std::set::Set;
+use server::Analyzer::{FileKey, Project, Reach, Root};
+use server::View::{TextOf, View};
+use src::Index::{Index, KeyOf, LinkKind, Reference, SemanticKind, SpanKey};
+use src::Source::{SourceSpan, Sources};
+
+pub enum SearchMode: u8 {
+    Rename, References, Implementations
+}
+
+pub struct Occurrence {
+    pub span: SourceSpan,
+    pub file: u32,
+    pub kind: SemanticKind,
+    pub declaration: bool,
+    pub written: bool
+}
+
+pub fn IsNamePart(byte: u8) -> bool {
+    byte.IsAsciiAlphanumeric() || byte == b'_' || !byte.IsAscii()
+}
+
+pub fn IsName(text: &String) -> bool {
+    !text.Empty() && !text[0].IsAsciiDigit() && text.AsBytes().Iter().All(|byte| IsNamePart(*byte))
+}
+
+pub fn HoldsWord(text: &String, word: &String) -> bool {
+    let (bytes, wanted) = (text.AsBytes(), word.AsBytes());
+    let (length, count) = (text.Length(), word.Length());
+    if count == 0 || length < count { return false; }
+    let first = wanted[0];
+    let mut i: usize = 0;
+
+    while i + count <= length {
+        if bytes[i] != first || (i > 0 && IsNamePart(bytes[i - 1])) || (i + count < length && IsNamePart(bytes[i + count])) {
+            i += 1;
+            continue;
+        }
+
+        let mut matched: usize = 1;
+        while matched < count && bytes[i + matched] == wanted[matched] { matched += 1; }
+        if matched == count { return true; }
+        i += 1;
+    }
+
+    false
+}
+
+pub fn IsShorthand(references: &Vector<Reference>) -> bool {
+    references.Iter().Any(|reference| reference.kind == SemanticKind::Field) && references.Iter().Any(|reference| reference.kind != SemanticKind::Field)
+}
+
+pub class Search {
+    pub project: &mut Project,
+    pub roots = Vector<&Root>(),
+    pub targets = Vector<SourceSpan>(),
+    pub keys = Vector<String>(),
+    pub shared = false,
+    waiting: Option<&u32>,
+    pub word = String(),
+    pub rival = String(),
+    seeds = Vector<SourceSpan>(),
+    mode: SearchMode,
+    chosen = Set<SpanKey>(),
+    numbers = Map<u32, u32>(),
+    names = Map<String, u32>(),
+    aliases = Set<String>();
+
+    Search(&mut this, view: &View, seeds: &Vector<Reference>, mode: SearchMode) {
+        (this.project, this.roots, this.mode, this.waiting) = (view.project, view.roots.Copy(), mode, view.waiting);
+
+        for seed in seeds {
+            if seed.target.end == 0 { continue; }
+            this.seeds.PushBack(seed.target);
+            this.shared |= seed.kind != SemanticKind::Local && seed.kind != SemanticKind::Parameter && seed.kind != SemanticKind::TypeParameter;
+        }
+
+        this.Resolve();
+    }
+
+    pub fn IndexOf(root: &Root) -> &Index {
+        &**root.index.AsRef().Unwrap()
+    }
+
+    pub fn NumberOf(&mut this, file: u32) -> u32 {
+        if let Some(number) = this.numbers.Get(&file) { return *number; }
+        let key = FileKey(&Sources().File(file).Unwrap().path);
+        let number = this.names.GetOrInsert(key.Copy(), this.keys.Length() as u32);
+        if *number as usize == this.keys.Length() { this.keys.PushBack(key); }
+        this.numbers[file] = *number;
+        *number
+    }
+
+    pub fn FindNumber(&this, key: &String) -> Option<u32> {
+        Some(*this.names.Get(key)?)
+    }
+
+    pub fn PlaceOf(&mut this, span: SourceSpan) -> SpanKey {
+        (this.NumberOf(span.file), span.start)
+    }
+
+    pub fn FileOf(&mut this, span: SourceSpan) -> &String {
+        let number = this.NumberOf(span.file);
+        &this.keys[number as usize]
+    }
+
+    pub fn Holds(&mut this, target: SourceSpan) -> bool {
+        target.end != 0 && this.chosen.Contains(&this.PlaceOf(target))
+    }
+
+    fn Choose(&mut this, target: SourceSpan) -> bool {
+        if target.end == 0 || !this.chosen.Insert(this.PlaceOf(target)) { return false; }
+        this.targets.PushBack(target);
+        true
+    }
+
+    fn Follow(&mut this, kinds: &[LinkKind], down: bool, up: bool) {
+        loop {
+            let count = this.targets.Length();
+
+            for root in this.roots {
+                for link in Search::IndexOf(root).links {
+                    if !kinds.Iter().Any(|kind| *kind == link.kind) { continue; }
+                    if down && this.Holds(link.to) { this.Choose(link.from); }
+                    if up && this.Holds(link.from) { this.Choose(link.to); }
+                }
+            }
+
+            if this.targets.Length() == count { return; }
+        }
+    }
+
+    fn Resolve(&mut this) {
+        this.chosen.Clear();
+        this.targets.Clear();
+        for seed in this.seeds { this.Choose(*seed); }
+
+        match this.mode {
+            SearchMode::Rename => { this.Follow(&[LinkKind::Constructor, LinkKind::Override, LinkKind::Requirement], true, true); },
+            SearchMode::Implementations => { this.Follow(&[LinkKind::Conformance, LinkKind::Base, LinkKind::Override, LinkKind::Requirement], true, false); },
+            SearchMode::References => {
+                this.Follow(&[LinkKind::Override, LinkKind::Requirement], false, true);
+                let ancestors = this.targets.Copy();
+                this.chosen.Clear();
+                this.targets.Clear();
+                for seed in this.seeds { this.Choose(*seed); }
+                this.Follow(&[LinkKind::Constructor, LinkKind::Override, LinkKind::Requirement], true, false);
+                for ancestor in ancestors { if this.project.Owns(this.FileOf(*ancestor)) { this.Choose(*ancestor); } }
+            }
+        }
+    }
+
+    fn Words(&mut this) -> Vector<String> {
+        let mut words = Vector<String>();
+
+        if !this.word.Empty() {
+            words.PushBack(this.word.Copy());
+            if !this.rival.Empty() { words.PushBack(this.rival.Copy()); }
+            return words;
+        }
+
+        for alias in this.aliases { words.PushBack(alias.Copy()); }
+
+        for target in this.targets {
+            let text = TextOf(*target);
+            if IsName(&text) && !words.Contains(&text) { words.PushBack(text); }
+        }
+
+        words
+    }
+
+    fn Covered(&this) -> Set<String> {
+        let mut covered = Set<String>();
+
+        for root in this.roots {
+            for (key, coverage) in root.files { if !coverage.library { covered.Insert(key.Copy()); } }
+        }
+
+        covered
+    }
+
+    fn Candidates(&mut this, paths: &Vector<String>) -> Set<String> {
+        let (words, covered) = (this.Words(), this.Covered());
+        let mut candidates = Set<String>();
+        if words.Empty() { return candidates; }
+
+        for path in paths {
+            let key = FileKey(path);
+            if covered.Contains(&key) { continue; }
+
+            let holds = if let Some(text) = this.project.Texts().Get(&key) {
+                words.Iter().Any(|word| HoldsWord(text, word))
+            } else {
+                match File::ReadText(path) {
+                    Ok(text) => words.Iter().Any(|word| HoldsWord(&text, word)),
+                    Err(_) => false
+                }
+            };
+
+            if holds { candidates.Insert(key); }
+        }
+
+        candidates
+    }
+
+    fn Next(&mut this, reaches: &Vector<Unique<Reach>>, candidates: &Set<String>, tried: &Set<String>) -> Option<String> {
+        let mut definitions = Set<String>();
+        for target in this.targets { definitions.Insert(this.FileOf(*target).Copy()); }
+        let (mut useful, mut fragments) = (Set<String>(), Set<String>());
+
+        for reach in reaches {
+            if definitions.AsSlice().Iter().Any(|key| reach.files.Contains(key)) { useful.Insert(reach.key.Copy()); }
+            for fragment in reach.fragments { fragments.Insert(fragment.Copy()); }
+        }
+
+        let mut best: Option<&Reach> = None;
+        let mut most: usize = 0;
+
+        for reach in reaches {
+            if !useful.Contains(&reach.key) || fragments.Contains(&reach.key) || tried.Contains(&reach.key) { continue; }
+            let count = candidates.AsSlice().Iter().Count(|key| reach.files.Contains(key) && (useful.Contains(key) || reach.fragments.Contains(key)));
+            if count == 0 || count < most || (count == most && best.Unwrap().files.Length() <= reach.files.Length()) { continue; }
+            (best, most) = (Some(&**reach), count);
+        }
+
+        Some(best?.path.Copy())
+    }
+
+    fn CollectAliases(&mut this) {
+        if this.mode != SearchMode::References { return; }
+
+        for occurrence in this.Occurrences() {
+            let text = TextOf(occurrence.span);
+            if text != "This" && IsName(&text) { this.aliases.Insert(text); }
+        }
+    }
+
+    pub fn IsSound(&this, key: &String) -> bool {
+        this.roots.Iter().Any(|root| root.sound && root.files.Contains(key))
+    }
+
+    fn IsBlocked(&mut this, root: &Root) -> bool {
+        if this.mode != SearchMode::Rename || root.sound { return false; }
+        let index = Search::IndexOf(root);
+        let word = this.word.Copy();
+
+        for (key, coverage) in root.files {
+            if !this.project.Owns(key) || this.IsSound(key) { continue; }
+            let Some(file) = Sources().File(coverage.id) else { continue; };
+            if !HoldsWord(&file.text, &word) { continue; }
+
+            if coverage.HasErrors() {
+                if let Some(references) = index.files.Get(&coverage.id) { for reference in references { if this.Holds(reference.target) { return true; } } }
+            }
+
+            for mention in this.project.Mentions(&coverage.path, &word) {
+                if mention.0 == *key && !index.At(coverage.id, mention.1).Iter().Any(|reference| reference.span.start == mention.1) { return true; }
+            }
+        }
+
+        false
+    }
+
+    pub fn Gather(&mut this, interrupt: &u32) -> bool {
+        if !this.shared { return true; }
+        this.project.Explore();
+
+        for extra in this.project.extras {
+            this.roots.PushBack(&**extra);
+            if this.IsBlocked(&**extra) { return true; }
+        }
+
+        let paths = this.project.SourcePaths();
+        let mut reaches = Vector<Unique<Reach>>();
+        let mut tried = Set<String>();
+
+        loop {
+            if AtomicLoad32(interrupt) != 0 { return false; }
+            this.Resolve();
+            this.CollectAliases();
+            let candidates = this.Candidates(&paths);
+            if candidates.Empty() { return true; }
+
+            if reaches.Empty() {
+                let covered = this.Covered();
+
+                for path in paths {
+                    if AtomicLoad32(interrupt) != 0 { return false; }
+                    if !covered.Contains(FileKey(path)) { reaches.PushBack(Unique<Reach>(this.project.Reach(path))); }
+                }
+            }
+
+            let Some(path) = this.Next(&reaches, &candidates, &tried) else { return true; };
+            tried.Insert(FileKey(&path));
+            let mut root = Unique<Root>(&path);
+            if !this.project.Survey(&mut *root, interrupt) { return false; }
+            root.Shrink();
+            this.project.extras.PushBack(root);
+            this.roots.PushBack(&**this.project.extras.Back().Unwrap());
+            if this.IsBlocked(this.roots[this.roots.Length() - 1]) { return true; }
+            if let Some(waiting) = this.waiting { if AtomicLoad32(waiting) != 0 { return false; } }
+        }
+    }
+
+    pub fn IsProtocol(&this, target: SourceSpan) -> bool {
+        this.roots.Iter().Any(|root| Search::IndexOf(root).At(target.file, target.start).Iter().Any(|reference| reference.kind == SemanticKind::Protocol))
+    }
+
+    pub fn Occurrences(&mut this) -> Vector<Occurrence> {
+        let mut occurrences = Vector<Occurrence>();
+        let mut seen = Set<SpanKey>();
+
+        for root in this.roots {
+            let index = Search::IndexOf(root);
+
+            for (file, references) in index.files {
+                let library = this.project.IsLibrary(this.FileOf(SourceSpan { file: *file, start: 0, end: 0 }));
+
+                for reference in references {
+                    if !this.Holds(reference.target) || (library && TextOf(reference.span) == "This") { continue; }
+                    let place = this.PlaceOf(reference.span);
+                    if !seen.Insert(place) { continue; }
+                    let written = index.writes.Contains(&KeyOf(reference.span));
+                    occurrences.PushBack(Occurrence { span: reference.span, file: this.NumberOf(*file), kind: reference.kind, declaration: this.PlaceOf(reference.target) == place, written: written });
+                }
+            }
+        }
+
+        occurrences.SortBy(|left, right| if left.file == right.file { left.span.start < right.span.start } else { this.keys[left.file as usize] < this.keys[right.file as usize] });
+        occurrences
+    }
+}

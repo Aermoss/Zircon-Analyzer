@@ -1,0 +1,139 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use server::Protocol::{Answer, Field, Object, Put};
+use server::Search::{IsShorthand, Search, SearchMode};
+use server::View::{LocationOf, RangeOf, View};
+use src::Index::{KeyOf, Reference, SemanticKind, SpanKey};
+use src::Source::SourceSpan;
+
+const HIGHLIGHT_TEXT: f64 = 1.0;
+const HIGHLIGHT_READ: f64 = 2.0;
+const HIGHLIGHT_WRITE: f64 = 3.0;
+
+fn ReferencesAt(view: &View, parameters: &Json) -> Vector<Reference> {
+    let Some(position) = Field(parameters, "position") else { return Vector<Reference>(); };
+    view.At(position)
+}
+
+fn Locations(targets: &Vector<SourceSpan>) -> Json {
+    let mut locations = Vector<Json>();
+    let mut seen = Vector<SpanKey>();
+
+    for target in targets {
+        if seen.Contains(&KeyOf(*target)) { continue; }
+        let Some(location) = LocationOf(*target) else { continue; };
+        seen.PushBack(KeyOf(*target));
+        locations.PushBack(location);
+    }
+
+    Json::Array(locations)
+}
+
+fn IsConstructed(references: &Vector<Reference>) -> bool {
+    references.Iter().Any(|reference| reference.kind == SemanticKind::Function && reference.target.end != 0) && references.Iter().All(|reference| reference.kind == SemanticKind::Function || reference.kind == SemanticKind::Type) && references[0].span.start != references[0].target.start
+}
+
+fn IsImported(view: &View, span: SourceSpan) -> bool {
+    let Some(unit) = view.Syntax() else { return false; };
+    unit.uses.Iter().Any(|declaration| declaration.items.Iter().Any(|item| KeyOf(item.span) == KeyOf(span) || KeyOf(item.alias_span) == KeyOf(span)))
+}
+
+pub fn Definition(view: &View, parameters: &Json) -> Json {
+    let references = ReferencesAt(view, parameters);
+    let mut targets = Vector<SourceSpan>();
+    let shorthand = IsShorthand(&references);
+    let constructed = IsConstructed(&references) && !IsImported(view, references[0].span);
+
+    for reference in references {
+        if shorthand && reference.kind != SemanticKind::Field { continue; }
+        if constructed && reference.kind == SemanticKind::Type { continue; }
+        targets.PushBack(reference.target);
+    }
+
+    Locations(&targets)
+}
+
+pub fn TypeDefinition(view: &View, parameters: &Json) -> Json {
+    let mut targets = Vector<SourceSpan>();
+
+    for reference in ReferencesAt(view, parameters) {
+        match reference.kind {
+            SemanticKind::Type | SemanticKind::Protocol | SemanticKind::TypeParameter => { targets.PushBack(reference.target); },
+            _ => { targets.PushBack(view.index.types[reference._type as usize].target); }
+        }
+    }
+
+    Locations(&targets)
+}
+
+pub fn Implementations(view: &View, parameters: &Json, interrupt: &u32) -> Answer {
+    let references = ReferencesAt(view, parameters);
+    let typed = references.Iter().Any(|reference| reference.kind == SemanticKind::Type || reference.kind == SemanticKind::Protocol);
+    let mut seeds = Vector<Reference>();
+
+    for reference in references {
+        if !typed || reference.kind == SemanticKind::Type || reference.kind == SemanticKind::Protocol { seeds.PushBack(*reference); }
+    }
+
+    let mut search = Search(view, &seeds, SearchMode::Implementations);
+    if !search.Gather(interrupt) { return Answer::Later; }
+    let mut targets = Vector<SourceSpan>();
+
+    for target in search.targets {
+        if seeds.Iter().Any(|seed| KeyOf(seed.target) == KeyOf(*target)) || search.IsProtocol(*target) { continue; }
+        targets.PushBack(*target);
+    }
+
+    Answer::Value(Locations(&targets))
+}
+
+pub fn Highlights(view: &View, parameters: &Json) -> Json {
+    let mut search = Search(view, &ReferencesAt(view, parameters), SearchMode::References);
+    search.roots.Truncate(1);
+    let mut highlights = Vector<Json>();
+
+    for occurrence in search.Occurrences() {
+        if occurrence.span.file != view.file { continue; }
+
+        let kind = match occurrence.kind {
+            SemanticKind::Field | SemanticKind::Constant | SemanticKind::Parameter | SemanticKind::Local => if occurrence.declaration || occurrence.written { HIGHLIGHT_WRITE } else { HIGHLIGHT_READ },
+            _ => HIGHLIGHT_TEXT
+        };
+
+        let mut highlight = Object("range", RangeOf(occurrence.span));
+        Put(&mut highlight, "kind", Json::Number(kind));
+        highlights.PushBack(highlight);
+    }
+
+    Json::Array(highlights)
+}
+
+pub fn References(view: &View, parameters: &Json, interrupt: &u32) -> Answer {
+    let mut search = Search(view, &ReferencesAt(view, parameters), SearchMode::References);
+    if !search.Gather(interrupt) { return Answer::Later; }
+    let mut declared = true;
+    if let Some(value) = Field(parameters, "context.includeDeclaration") { declared = value.AsBool().UnwrapOr(true); }
+    let mut locations = Vector<Json>();
+
+    for occurrence in search.Occurrences() {
+        if occurrence.declaration && !declared { continue; }
+        if let Some(location) = LocationOf(occurrence.span) { locations.PushBack(location); }
+    }
+
+    Answer::Value(Json::Array(locations))
+}

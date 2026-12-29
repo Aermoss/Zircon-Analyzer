@@ -1,0 +1,658 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::map::Map;
+use std::path::Path;
+use std::ptr::SameObject;
+use std::set::Set;
+use server::Analyzer::{FileKey, Project, Root};
+use server::Protocol::{Answer, Field, Object, Put, Text, TextField, UriOf};
+use server::Search::{HoldsWord, IsName, IsNamePart, IsShorthand, Search, SearchMode};
+use server::Syntax::{MembersOf, NameOf};
+use server::View::{RangeOf, TextOf, View};
+use src::AST::{ASTDeclaration, ASTDeclarationKind, ASTExternDeclaration, ASTFunctionDeclaration};
+use src::Index::{KeyOf, NoSpan, Reference, SemanticKind, SpanKey};
+use src::Logger::LogSeverity;
+use src::Source::{SourceSpan, Sources};
+use src::Token::{StringToKeyword, TokenType};
+use src::Unit::Unit;
+
+const RESERVED_NAMES: &str = "This this str void bool char isize usize size_of align_of offset_of type_id type_name caller_location volatile_read volatile_write slice construct take destruct";
+const SPECIAL_NAMES: &str = "Copy Next Iter Main";
+
+fn IsReserved(name: &String) -> bool {
+    if StringToKeyword(name) != TokenType::Unknown || name == "_" || RESERVED_NAMES.Split(' ').Contains(name) { return true; }
+    if name.Length() < 2 || (name[0] != b'i' && name[0] != b'u' && name[0] != b'f') { return false; }
+    name.SubString(1).AsBytes().Iter().All(|byte| byte.IsAsciiDigit())
+}
+
+fn IsText(span: SourceSpan, text: &String) -> bool {
+    if (span.end - span.start) as usize != text.Length() { return false; }
+    let source = Sources().File(span.file).Unwrap().text.AsBytes();
+    let bytes = text.AsBytes();
+    for i in 0..bytes.Length() { if source[span.start as usize + i] != bytes[i] { return false; } }
+    true
+}
+
+fn DescribePlace(span: SourceSpan) -> String {
+    let file = Sources().File(span.file).Unwrap();
+    Path(&file.path).FileName() + ":" + (file.Line(span.start) + 1).ToString()
+}
+
+fn Unresolved(view: &View, offset: u32) -> String {
+    let text = &view.Source().text;
+    let (mut start, mut end) = (offset as usize, offset as usize);
+    while start > 0 && IsNamePart(text[start - 1]) { start -= 1; }
+    while end < text.Length() && IsNamePart(text[end]) { end += 1; }
+    let name = text.SubString(start, end - start);
+    if !IsName(&name) { return "There is no name to rename here.".ToString(); }
+    if IsReserved(&name) { return "'" + name + "' is a word of the language and cannot be renamed."; }
+    "The compiler does not know what '" + name + "' means here, so it cannot be renamed."
+}
+
+class Subject {
+    pub references = Vector<Reference>(),
+    pub span: SourceSpan = NoSpan(),
+    pub name = String(),
+    pub alias = false;
+
+    pub fn Read(&mut this, view: &View, parameters: &Json) -> Option<String> {
+        let Some(position) = Field(parameters, "position") else { return Some("There is no name to rename here.".ToString()); };
+        let offset = view.OffsetOf(position);
+        let found = view.index.At(view.file, offset);
+        if found.Empty() { return Some(Unresolved(view, offset)); }
+        let shorthand = IsShorthand(&found);
+        (this.span, this.name) = (found[0].span, TextOf(found[0].span));
+        if !IsName(&this.name) { return Some("Operators cannot be renamed.".ToString()); }
+        if IsReserved(&this.name) { return Some("'" + this.name + "' is a word of the language and cannot be renamed."); }
+
+        for reference in found {
+            match reference.kind {
+                SemanticKind::Module => { return Some("'" + this.name + "' is a module, rename its file instead."); },
+                SemanticKind::Builtin | SemanticKind::Primitive => { return Some("'" + this.name + "' is built into the language and cannot be renamed."); },
+                _ => {}
+            }
+
+            if reference.target.end == 0 || (shorthand && reference.kind == SemanticKind::Field) { continue; }
+            this.references.PushBack(*reference);
+            this.alias |= !IsText(reference.target, &this.name);
+        }
+
+        if this.references.Empty() { return Some("The definition of '" + this.name + "' is not known, so it cannot be renamed."); }
+        None
+    }
+
+    pub fn IsPrivateAlias(&this, view: &View) -> bool {
+        let Some(unit) = view.Syntax() else { return false; };
+
+        for declaration in unit.uses {
+            for item in declaration.items { if item.alias == this.name && item.alias_span.end != 0 { return !declaration.exported; } }
+        }
+
+        false
+    }
+}
+
+class Site {
+    pub span: SourceSpan,
+    pub file: u32,
+    pub inside: Option<SemanticKind> = None,
+    pub outside: Option<SemanticKind> = None;
+
+    Site(&mut this, span: SourceSpan, file: u32) {
+        (this.span, this.file) = (span, file);
+    }
+}
+
+class Edit {
+    pub span: SourceSpan,
+    pub file: u32,
+    pub text: String,
+    pub inside: u32,
+    pub outside: u32;
+
+    Edit(&mut this, site: &Site, text: String, inside: usize, outside: usize) {
+        (this.span, this.file, this.text, this.inside, this.outside) = (site.span, site.file, text, inside as u32, outside as u32);
+    }
+}
+
+class EditedFile {
+    pub id: u32,
+    pub edits = Vector<Edit>(),
+    shifts = Vector<i64>();
+
+    EditedFile(&mut this, id: u32) {
+        this.id = id;
+    }
+
+    pub fn Arrange(&mut this) {
+        this.edits.SortBy(|left, right| left.span.start < right.span.start);
+        let mut shift: i64 = 0;
+
+        for edit in this.edits {
+            this.shifts.PushBack(shift);
+            shift += edit.text.Length() as i64 - (edit.span.end - edit.span.start) as i64;
+        }
+
+        this.shifts.PushBack(shift);
+    }
+
+    pub fn Moved(&this, start: u32, inside: bool) -> u32 {
+        let (mut low, mut high) = (0usize, this.edits.Length());
+
+        while low < high {
+            let middle = (low + high) / 2;
+            if this.edits[middle].span.start < start { low = middle + 1; } else { high = middle; }
+        }
+
+        let moved = (start as i64 + this.shifts[low]) as u32;
+        if low == this.edits.Length() || this.edits[low].span.start != start { return moved; }
+        moved + (if inside { this.edits[low].inside } else { this.edits[low].outside })
+    }
+
+    pub fn Applied(&this) -> String {
+        let text = &Sources().File(this.id).Unwrap().text;
+        let mut result = String();
+        let mut position: usize = 0;
+
+        for edit in this.edits {
+            result += text.SubString(position, edit.span.start as usize - position) + edit.text;
+            position = edit.span.end as usize;
+        }
+
+        result + text.SubString(position)
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut changes = Vector<Json>();
+
+        for edit in this.edits {
+            let mut change = Object("range", RangeOf(edit.span));
+            Put(&mut change, "newText", Text(&edit.text));
+            changes.PushBack(change);
+        }
+
+        Json::Array(changes)
+    }
+}
+
+enum Verdict {
+    Interrupted, Accepted, Rejected(String)
+}
+
+class Renaming {
+    view: &View,
+    subject: &Subject,
+    name: String,
+    search: Search,
+    confined: bool,
+    sites = Map<SpanKey, Site>(),
+    files = Map<u32, EditedFile>(),
+    split = false,
+    trimmed = Vector<SourceSpan>();
+
+    Renaming(&mut this, view: &View, subject: &Subject, name: String) {
+        (this.view, this.subject, this.name) = (view, subject, name);
+        this.search = Search(view, &subject.references, SearchMode::Rename);
+        this.search.word = subject.name.Copy();
+        this.search.rival = this.name.Copy();
+        this.confined = !this.search.shared;
+
+        if subject.alias && subject.IsPrivateAlias(view) {
+            this.search.shared = false;
+            this.confined = true;
+        }
+    }
+
+    fn DeclarationIn(&this, declarations: &Vector<&ASTDeclaration>, target: SourceSpan) -> Option<(&ASTDeclaration, bool)> {
+        for declaration in declarations {
+            if KeyOf(declaration.name_span) == KeyOf(target) { return Some((declaration, false)); }
+            if declaration.kind != ASTDeclarationKind::Extern { continue; }
+
+            for nested in (declaration as &ASTExternDeclaration).declarations {
+                if KeyOf(nested.name_span) == KeyOf(target) { return Some((nested, true)); }
+            }
+        }
+
+        None
+    }
+
+    fn DeclarationOf(&mut this, target: SourceSpan) -> Option<(&ASTDeclaration, bool)> {
+        if let Some(unit) = this.search.project.UnitOf(this.search.FileOf(target)) { return this.DeclarationIn(&unit.declarations, target); }
+
+        for root in this.search.roots {
+            for (key, _) in root.files {
+                let Some(unit) = this.search.project.UnitOf(key) else { continue; };
+                if unit.files.Contains(&target.file) { return this.DeclarationIn(&unit.declarations, target); }
+            }
+        }
+
+        None
+    }
+
+    pub fn Objection(&mut this) -> Option<String> {
+        if this.subject.alias { return None; }
+        let name = &this.subject.name;
+        let targets = this.search.targets.Copy();
+
+        for target in targets {
+            let own = this.subject.references.Iter().Any(|reference| KeyOf(reference.target) == KeyOf(*target));
+            let key = this.search.FileOf(*target).Copy();
+
+            if !this.search.project.Owns(&key) {
+                let place = if this.search.project.IsLibrary(&key) { "in the library" } else { "outside the project" };
+                return Some(if own { "'" + name + "' is defined " + place + " and cannot be renamed." } else { "'" + name + "' is tied to a definition " + place + ", in " + DescribePlace(*target) + ", so it cannot be renamed." });
+            }
+
+            let Some((declaration, foreign)) = this.DeclarationOf(*target) else { continue; };
+            if foreign { return Some("'" + name + "' is an external symbol and cannot be renamed."); }
+            if declaration.kind != ASTDeclarationKind::Function { continue; }
+            if name == "Main" { return Some("'Main' is where the program starts and cannot be renamed.".ToString()); }
+            if (declaration as &ASTFunctionDeclaration).no_mangle { return Some("'" + name + "' is exported by its name, so it cannot be renamed."); }
+        }
+
+        if name == "Copy" { return Some("'Copy' has a special meaning for the compiler and cannot be renamed.".ToString()); }
+        None
+    }
+
+    fn CollectSites(&mut this) {
+        for root in this.search.roots {
+            for (file, references) in Search::IndexOf(root).files {
+                if this.confined && !this.IsConfinedTo(*file) { continue; }
+                if !this.search.project.Owns(this.search.FileOf(SourceSpan { file: *file, start: 0, end: 0 })) { continue; }
+
+                for reference in references {
+                    if !IsText(reference.span, &this.subject.name) { continue; }
+                    let inside = this.search.Holds(reference.target);
+                    let place = this.search.PlaceOf(reference.span);
+                    if !inside && reference.target.end == 0 && !Renaming::IsUnnamed(reference.kind) { continue; }
+                    if !this.sites.Contains(&place) { this.sites[place] = Site(reference.span, this.search.NumberOf(*file)); }
+                    let site = &mut this.sites[&place];
+                    if inside { site.inside = Some(reference.kind); } else if reference.target.end != 0 || reference.kind == SemanticKind::Module { site.outside = Some(reference.kind); }
+                }
+            }
+        }
+    }
+
+    fn IsUnnamed(kind: SemanticKind) -> bool {
+        kind == SemanticKind::Function || kind == SemanticKind::Builtin || kind == SemanticKind::Primitive || kind == SemanticKind::Module
+    }
+
+    fn IsConfinedTo(&mut this, file: u32) -> bool {
+        this.search.NumberOf(file) == this.search.NumberOf(this.subject.span.file)
+    }
+
+    fn ImportAt(&this, site: &Site) -> Option<(&Unit, bool)> {
+        for root in this.search.roots {
+            for (key, _) in root.files {
+                let Some(unit) = this.search.project.UnitOf(key) else { continue; };
+                if !unit.files.Contains(&site.span.file) { continue; }
+
+                for declaration in unit.uses {
+                    for item in declaration.items { if KeyOf(item.span) == KeyOf(site.span) && item.alias_span.end == 0 { return Some((unit, declaration.exported)); } }
+                }
+            }
+        }
+
+        None
+    }
+
+    fn Needs(&this, unit: &Unit) -> (bool, bool) {
+        let (mut old, mut new) = (false, false);
+        let mut imports = Set<SpanKey>();
+        for declaration in unit.uses { for item in declaration.items { imports.Insert(KeyOf(item.span)); } }
+
+        for (_, site) in this.sites {
+            if imports.Contains(&KeyOf(site.span)) || !unit.files.Contains(&site.span.file) { continue; }
+            old |= site.outside.IsSome();
+            new |= site.inside.IsSome();
+        }
+
+        (old, new)
+    }
+
+    fn EditOfImport(&mut this, site: &Site, unit: &Unit, exported: bool) -> Option<Edit> {
+        let old = &this.subject.name;
+        let (needs_old, needs_new) = this.Needs(unit);
+        this.split = true;
+        if exported || needs_old == needs_new { return Some(Edit(site, "{" + old + ", " + this.name + "}", old.Length() + 3, 1)); }
+        this.trimmed.PushBack(site.span);
+        if needs_new { Some(Edit(site, this.name.Copy(), 0, 0)) } else { None }
+    }
+
+    fn EditOf(&mut this, site: &Site) -> Result<Option<Edit>, String> {
+        let old = &this.subject.name;
+        let Some(outside) = site.outside else { return Ok(Some(Edit(site, this.name.Copy(), 0, 0))); };
+        let inside = site.inside.Unwrap();
+        if inside == SemanticKind::Field && outside != SemanticKind::Field { return Ok(Some(Edit(site, this.name + ": " + old, 0, this.name.Length() + 2))); }
+        if inside != SemanticKind::Field && outside == SemanticKind::Field { return Ok(Some(Edit(site, old + ": " + this.name, old.Length() + 2, 0))); }
+
+        if let Some((unit, exported)) = this.ImportAt(site) { return Ok(this.EditOfImport(site, unit, exported)); }
+        Err("'" + old + "' in " + DescribePlace(site.span) + " also stands for another definition of the same name, so it cannot be renamed.")
+    }
+
+    pub fn Plan(&mut this) -> Option<String> {
+        this.CollectSites();
+
+        for (_, site) in this.sites {
+            if site.inside.IsNone() { continue; }
+
+            match this.EditOf(site) {
+                Ok(edit) => {
+                    let Some(edit) = edit else { continue; };
+                    if !this.files.Contains(&site.file) { this.files[site.file] = EditedFile(site.span.file); }
+                    this.files[&site.file].edits.PushBack(edit);
+                },
+                Err(reason) => { return Some(reason); }
+            }
+        }
+
+        for (_, file) in this.files { file.Arrange(); }
+        this.FindErrors()
+    }
+
+    fn ShownPath(&this, path: &String) -> String {
+        let folder = &this.search.project.include_paths[0];
+        if path.Length() <= folder.Length() + 1 || FileKey(&path.SubString(0, path.FloorBoundary(folder.Length()))) != FileKey(folder) { return path.Copy(); }
+        path.SubString(path.CeilBoundary(folder.Length() + 1)).Replace("\\", "/")
+    }
+
+    fn FindErrors(&mut this) -> Option<String> {
+        for (number, file) in this.files {
+            let key = &this.search.keys[*number as usize];
+
+            if this.search.IsSound(key) { continue; }
+
+            for root in this.search.roots {
+                let Some(coverage) = root.files.Get(key) else { continue; };
+                if coverage.HasErrors() { return Some("'" + this.ShownPath(&Sources().File(file.id).Unwrap().path) + "' has errors, fix them before renaming '" + this.subject.name + "'."); }
+            }
+        }
+
+        None
+    }
+
+    fn Extent(&this, file: u32) -> (u32, u32) {
+        let edits = &this.files[&file].edits;
+        (edits[0].span.start, edits.Back().Unwrap().span.start)
+    }
+
+    pub fn Unknown(&mut this) -> Option<String> {
+        let mut seen = Set<String>();
+        let word = this.subject.name.Copy();
+
+        for root in this.search.roots {
+            for (key, coverage) in root.files {
+                if !this.search.project.Owns(key) || !seen.Insert(key.Copy()) { continue; }
+                let Some(unit) = this.search.project.UnitOf(key) else { continue; };
+                if !unit.files.Iter().Any(|file| HoldsWord(&Sources().File(*file).Unwrap().text, &word)) { continue; }
+
+                for mention in this.search.project.Mentions(&coverage.path, &word) {
+                    let Some(number) = this.search.FindNumber(&mention.0) else { continue; };
+                    if this.sites.Contains(&(number, mention.1)) { continue; }
+
+                    if this.confined {
+                        if !this.files.Contains(&number) { continue; }
+                        let (first, last) = this.Extent(number);
+                        if mention.1 < first || mention.1 > last { continue; }
+                    }
+
+                    return Some("The compiler does not know what '" + word + "' means in " + Path(&coverage.path).FileName() + ":" + mention.2.ToString() + ", so it cannot be renamed safely.");
+                }
+            }
+        }
+
+        None
+    }
+
+    fn NeedsCheck(&mut this) -> bool {
+        if this.split || SPECIAL_NAMES.Split(' ').Contains(&this.name) || SPECIAL_NAMES.Split(' ').Contains(&this.subject.name) { return true; }
+
+        for root in this.search.roots {
+            for (key, coverage) in root.files {
+                let Some(file) = Sources().File(coverage.id) else { continue; };
+                if HoldsWord(&file.text, &this.name) && (!this.confined || this.IsConfinedTo(coverage.id) || this.IsConstant(key)) { return true; }
+            }
+        }
+
+        false
+    }
+
+    fn IsConstant(&this, key: &String) -> bool {
+        let Some(unit) = this.search.project.UnitOf(key) else { return false; };
+        if unit.uses.Iter().Any(|declaration| declaration.exported && declaration.items.Iter().Any(|item| item.alias == this.name)) { return true; }
+
+        for declaration in unit.declarations {
+            match declaration.kind {
+                ASTDeclarationKind::Constant | ASTDeclarationKind::Static => { if NameOf(declaration) == this.name { return true; } },
+                ASTDeclarationKind::Enumeration | ASTDeclarationKind::Variant | ASTDeclarationKind::Extern => { if MembersOf(declaration).Iter().Any(|member| member.kind != ASTDeclarationKind::Function && NameOf(*member) == this.name) { return true; } },
+                _ => {}
+            }
+        }
+
+        false
+    }
+
+    fn OwnerOf(&this, declarations: &Vector<&ASTDeclaration>, span: SourceSpan) -> Option<&ASTDeclaration> {
+        let mut owner: Option<&ASTDeclaration> = None;
+
+        for declaration in declarations {
+            let start = declaration.span;
+            if start.file != span.file || start.start > span.start || declaration.kind == ASTDeclarationKind::Use { continue; }
+            if owner.IsNone() || owner.Unwrap().span.start < start.start { owner = Some(declaration); }
+        }
+
+        owner
+    }
+
+    fn SharesOwner(&this, first: &Reference, second: &Reference) -> bool {
+        for root in this.search.roots {
+            for (key, _) in root.files {
+                let Some(unit) = this.search.project.UnitOf(key) else { continue; };
+                if !unit.files.Contains(&first.span.file) || !unit.files.Contains(&second.span.file) { continue; }
+                let (Some(left), Some(right)) = (this.OwnerOf(&unit.declarations, first.span), this.OwnerOf(&unit.declarations, second.span)) else { continue; };
+                let (outer, other) = (KeyOf(left.name_span) == KeyOf(first.span), KeyOf(right.name_span) == KeyOf(second.span));
+                if outer || other { return outer && other; }
+                return SameObject(left, right) && !(left.kind == ASTDeclarationKind::Variant && first.kind == SemanticKind::Field);
+            }
+        }
+
+        false
+    }
+
+    fn ExtentOf(references: &Vector<Reference>, target: SourceSpan) -> (u32, u32) {
+        let (mut first, mut last) = (target.start, target.start);
+
+        for reference in references {
+            if KeyOf(reference.target) != KeyOf(target) { continue; }
+            if reference.span.start < first { first = reference.span.start; }
+            if reference.span.start > last { last = reference.span.start; }
+        }
+
+        (first, last)
+    }
+
+    fn IsScoped(kind: SemanticKind) -> bool {
+        kind == SemanticKind::Local || kind == SemanticKind::Parameter || kind == SemanticKind::TypeParameter
+    }
+
+    fn Clashes(&this, references: &Vector<Reference>, own: &Reference, other: &Reference) -> bool {
+        let scoped = Renaming::IsScoped(own.kind);
+        if scoped != Renaming::IsScoped(other.kind) { return false; }
+        if !scoped { return this.SharesOwner(own, other); }
+        if own.span.file != other.span.file { return false; }
+        let (first, last) = Renaming::ExtentOf(references, own.target);
+        let (start, end) = Renaming::ExtentOf(references, other.target);
+        first <= end && start <= last
+    }
+
+    fn Conflict(&mut this) -> Option<String> {
+        for root in this.search.roots {
+            let index = Search::IndexOf(root);
+            let (mut own, mut others) = (Vector<Reference>(), Vector<Reference>());
+
+            for (_, references) in index.files {
+                for reference in references {
+                    if KeyOf(reference.span) != KeyOf(reference.target) { continue; }
+                    if this.search.Holds(reference.target) { own.PushBack(*reference); } else if IsText(reference.span, &this.name) { others.PushBack(*reference); }
+                }
+            }
+
+            for first in own {
+                for second in others {
+                    if this.Clashes(&index.files[&first.span.file], first, second) { return Some("'" + this.name + "' already exists in " + DescribePlace(second.span) + "."); }
+                }
+            }
+        }
+
+        None
+    }
+
+    fn IsTouched(&this, root: &Root) -> bool {
+        for (number, _) in this.files { if root.files.Contains(&this.search.keys[*number as usize]) { return true; } }
+        false
+    }
+
+    pub fn Check(&mut this, interrupt: &u32) -> Verdict {
+        if !this.NeedsCheck() { return Verdict::Accepted; }
+        if let Some(reason) = this.Conflict() { return Verdict::Rejected(reason); }
+        let mut texts = this.search.project.Texts().Copy();
+        let mut changed = Set<String>();
+
+        for (number, file) in this.files {
+            let key = &this.search.keys[*number as usize];
+            texts[key.Copy()] = file.Applied();
+            changed.Insert(key.Copy());
+        }
+
+        let mut fork = Unique<Project>(this.search.project, &texts, changed);
+
+        for root in this.search.roots {
+            if !this.IsTouched(root) { continue; }
+            let mut renamed = Root(&root.path);
+            if !fork.Survey(&mut renamed, interrupt) { return Verdict::Interrupted; }
+            if let Some(reason) = this.Difference(root, &renamed) { return Verdict::Rejected(reason); }
+        }
+
+        Verdict::Accepted
+    }
+
+    fn CountErrors(root: &Root) -> usize {
+        let mut count: usize = 0;
+        for (_, coverage) in root.files { count += coverage.diagnostics.Iter().Count(|diagnostic| diagnostic.severity == LogSeverity::Error); }
+        count
+    }
+
+    fn Moved(&mut this, span: SourceSpan, inside: bool) -> SpanKey {
+        let number = this.search.NumberOf(span.file);
+        let start = if let Some(file) = this.files.Get(&number) { file.Moved(span.start, inside) } else { span.start };
+        (number, start)
+    }
+
+    fn Difference(&mut this, before: &Root, after: &Root) -> Option<String> {
+        if (before.sound && !after.sound) || Renaming::CountErrors(after) > Renaming::CountErrors(before) {
+            for (_, coverage) in after.files {
+                for diagnostic in coverage.diagnostics {
+                    if diagnostic.severity != LogSeverity::Error { continue; }
+                    return Some("The name '" + this.name + "' does not fit in " + Path(&coverage.path).FileName() + ":" + (diagnostic.range.line + 1).ToString() + ": " + diagnostic.message);
+                }
+            }
+
+            return Some("The name '" + this.name + "' does not fit, the code would not compile with it.");
+        }
+
+        let mut skipped = Set<SpanKey>();
+        for span in this.trimmed { skipped.Insert(this.Moved(*span, true)); }
+        let mut found = Set<(SpanKey, SpanKey)>();
+
+        for (file, references) in Search::IndexOf(after).files {
+            if !this.search.project.Owns(this.search.FileOf(SourceSpan { file: *file, start: 0, end: 0 })) { continue; }
+
+            for reference in references {
+                let place = this.search.PlaceOf(reference.span);
+                if reference.target.end != 0 && reference.kind != SemanticKind::Module && !skipped.Contains(&place) { found.Insert((place, this.search.PlaceOf(reference.target))); }
+            }
+        }
+
+        let mut expected = Set<(SpanKey, SpanKey)>();
+
+        for (file, references) in Search::IndexOf(before).files {
+            if !this.search.project.Owns(this.search.FileOf(SourceSpan { file: *file, start: 0, end: 0 })) { continue; }
+
+            for reference in references {
+                if reference.target.end == 0 || reference.kind == SemanticKind::Module { continue; }
+                let inside = this.search.Holds(reference.target);
+                let pair = (this.Moved(reference.span, inside), this.Moved(reference.target, inside));
+                if skipped.Contains(&pair.0) { continue; }
+                if !found.Contains(&pair) { return Some("The name '" + this.name + "' would change what '" + TextOf(reference.span) + "' means in " + DescribePlace(reference.span) + "."); }
+                expected.Insert(pair);
+            }
+        }
+
+        if expected.Length() == found.Length() { return None; }
+
+        for (_, references) in Search::IndexOf(after).files {
+            for reference in references {
+                if reference.target.end == 0 || reference.kind == SemanticKind::Module { continue; }
+                let pair = (this.search.PlaceOf(reference.span), this.search.PlaceOf(reference.target));
+                if found.Contains(&pair) && !expected.Contains(&pair) { return Some("The name '" + this.name + "' would change what '" + TextOf(reference.span) + "' means in " + DescribePlace(reference.span) + "."); }
+            }
+        }
+
+        Some("The name '" + this.name + "' would change the meaning of the code in '" + this.ShownPath(&before.path) + "'.")
+    }
+
+    pub fn Gather(&mut this, interrupt: &u32) -> bool {
+        this.search.Gather(interrupt)
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut changes = Map<String, Json>();
+        for (_, file) in this.files { changes[UriOf(&Sources().File(file.id).Unwrap().path)] = file.ToJson(); }
+        Object("changes", Json::Object(changes))
+    }
+}
+
+pub fn PrepareRename(view: &View, parameters: &Json) -> Answer {
+    let mut subject = Subject();
+    if let Some(reason) = subject.Read(view, parameters) { return Answer::Failure(reason); }
+    if let Some(reason) = Renaming(view, &subject, String()).Objection() { return Answer::Failure(reason); }
+    let mut result = Object("range", RangeOf(subject.span));
+    Put(&mut result, "placeholder", Text(&subject.name));
+    Answer::Value(result)
+}
+
+pub fn Rename(view: &View, parameters: &Json, interrupt: &u32) -> Answer {
+    let mut subject = Subject();
+    if let Some(reason) = subject.Read(view, parameters) { return Answer::Failure(reason); }
+    let name = if let Some(name) = TextField(parameters, "newName") { name.Copy() } else { String() };
+    if !IsName(&name) { return Answer::Failure("'" + name + "' is not a valid name."); }
+    if IsReserved(&name) { return Answer::Failure("'" + name + "' is a word of the language, choose another name."); }
+    let mut renaming = Renaming(view, &subject, name.Copy());
+    if let Some(reason) = renaming.Objection() { return Answer::Failure(reason); }
+    if name == subject.name { return Answer::Value(renaming.ToJson()); }
+    if !renaming.Gather(interrupt) { return Answer::Later; }
+    if let Some(reason) = renaming.Objection() { return Answer::Failure(reason); }
+    if let Some(reason) = renaming.Plan() { return Answer::Failure(reason); }
+    if let Some(reason) = renaming.Unknown() { return Answer::Failure(reason); }
+
+    match renaming.Check(interrupt) {
+        Verdict::Interrupted => Answer::Later,
+        Verdict::Accepted => Answer::Value(renaming.ToJson()),
+        Verdict::Rejected(reason) => Answer::Failure(reason)
+    }
+}

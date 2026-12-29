@@ -1,0 +1,325 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::path::Path;
+use server::Analyzer::{FileKey, Project};
+use server::Edits::EditSet;
+use server::Syntax::NameOf;
+use server::View::TextOf;
+use src::AST::*;
+use src::Lexer::Lexer;
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Token::TokenType;
+use src::Unit::Unit;
+
+const WHOLE_MODULE: &str = "";
+const WHOLE_CONTENT: &str = "*";
+
+pub class UseName: Copyable {
+    pub module: String,
+    pub name: String,
+    pub span: SourceSpan;
+
+    UseName(&mut this, module: String, name: String, span: SourceSpan) {
+        (this.module, this.name, this.span) = (module, name, span);
+    }
+
+    pub fn Copy(&this) -> UseName {
+        UseName(this.module.Copy(), this.name.Copy(), this.span)
+    }
+
+    pub fn IsAlone(&this) -> bool {
+        this.name == WHOLE_MODULE || this.name == WHOLE_CONTENT || this.name.StartsWith(" as ")
+    }
+
+    pub fn IsBefore(&this, other: &UseName) -> bool {
+        let (left, right) = (this.module == "std" || this.module.StartsWith("std::"), other.module == "std" || other.module.StartsWith("std::"));
+        if left != right { return left; }
+        if this.module != other.module { return this.module < other.module; }
+        if this.IsAlone() != other.IsAlone() { return this.IsAlone(); }
+        this.name < other.name
+    }
+}
+
+pub fn NamesOfUse(declaration: &ASTUseDeclaration) -> Vector<UseName> {
+    let mut names = Vector<UseName>();
+
+    for item in declaration.items {
+        let length = item.path.Length();
+        let mut split = length - item.rest.Length();
+        if item.rest.Length() == length && !item.glob { split = length - 1; }
+        if item.rest.Length() == length && item.glob { split = length; }
+        if item.rest.Empty() && !item.glob && item.owner.IsSome() { split = length - 1; }
+        let mut module = Vector<String>();
+        let mut rest = Vector<String>();
+        for i in 0..length { if i < split { module.PushBack(item.path[i].Copy()); } else { rest.PushBack(item.path[i].Copy()); } }
+        if item.glob { rest.PushBack("*".ToString()); }
+        let renamed = !item.glob && item.alias != item.path[length - 1];
+        names.PushBack(UseName(module.Join("::"), rest.Join("::") + (if renamed { " as " + item.alias } else { String() }), item.span));
+    }
+
+    names
+}
+
+fn LineOf(module: &String, names: &Vector<String>) -> String {
+    if names.Length() > 1 { return "use " + module + "::{" + names.Join(", ") + "};"; }
+    if names[0].Empty() || names[0].StartsWith(" as ") { return "use " + module + names[0] + ";"; }
+    "use " + (if module.Empty() { String() } else { module + "::" }) + names[0] + ";"
+}
+
+pub fn UseLines(names: &Vector<UseName>) -> Vector<String> {
+    let mut sorted = names.Copy();
+    sorted.SortBy(|left, right| left.IsBefore(right));
+    let mut lines = Vector<String>();
+    let mut i: usize = 0;
+
+    while i < sorted.Length() {
+        let mut group = Vector<String>();
+        let first = &sorted[i];
+        group.PushBack(first.name.Copy());
+        i += 1;
+
+        while i < sorted.Length() && sorted[i].module == first.module && (sorted[i].name == first.name || (!sorted[i].IsAlone() && !first.IsAlone())) {
+            if !group.Contains(&sorted[i].name) { group.PushBack(sorted[i].name.Copy()); }
+            i += 1;
+        }
+
+        lines.PushBack(LineOf(&first.module, &group));
+    }
+
+    lines
+}
+
+pub fn ConditionalRanges(file: u32) -> Vector<(u32, u32)> {
+    let mut lexer = Lexer();
+    let tokens = lexer.Scan(file);
+    let mut ranges = Vector<(u32, u32)>();
+    let (mut depth, mut start) = (0usize, 0u32);
+
+    for i in 1..tokens.Length() {
+        if tokens[i - 1]._type != TokenType::PreprocessorStart { continue; }
+
+        if tokens[i]._type == TokenType::If {
+            if depth == 0 { start = tokens[i].span.start; }
+            depth += 1;
+        } else if tokens[i]._type == TokenType::Endif && depth > 0 {
+            depth -= 1;
+            if depth == 0 { ranges.PushBack((start, tokens[i].span.end)); }
+        }
+    }
+
+    if depth > 0 { ranges.PushBack((start, u32::MAX)); }
+    ranges
+}
+
+pub class Imports {
+    project: &mut Project,
+    unit: &Unit,
+    file: u32,
+    source: &SourceFile,
+    pub newline: String,
+    declarations = Vector<&ASTUseDeclaration>();
+
+    Imports(&mut this, project: &mut Project, unit: &Unit, file: u32) {
+        (this.project, this.unit, this.file, this.source) = (project, unit, file, Sources().File(file).Unwrap());
+        this.newline = (if this.source.text.Contains("\r\n") { "\r\n" } else { "\n" }).ToString();
+        let conditional = ConditionalRanges(file);
+
+        for declaration in unit.declarations {
+            if declaration.kind != ASTDeclarationKind::Use || declaration.extent.file != file || declaration.exported { continue; }
+            if (declaration as &ASTUseDeclaration).items.Iter().Any(|item| item.broken) || (declaration as &ASTUseDeclaration).items.Empty() { continue; }
+            let start = declaration.extent.start;
+            if conditional.Iter().Any(|range| range.0 <= start && start < range.1) || !this.IsPlain(declaration.extent) { continue; }
+            this.declarations.PushBack(declaration as &ASTUseDeclaration);
+        }
+    }
+
+    fn IsPlain(&this, span: SourceSpan) -> bool {
+        let text = TextOf(span);
+        if !text.StartsWith("use ") || !text.EndsWith(";") || text.Contains("//") || text.Contains("/*") { return false; }
+        this.source.LineStart(this.source.Line(span.start)) == span.start
+    }
+
+    fn RestOf(&this, offset: u32) -> String {
+        let line = this.source.Line(offset);
+        this.source.LineText(line).SubString((offset - this.source.LineStart(line)) as usize).Strip()
+    }
+
+    fn Blocks(&this) -> Vector<Vector<&ASTUseDeclaration>> {
+        let mut blocks = Vector<Vector<&ASTUseDeclaration>>();
+        let mut previous: Option<usize> = None;
+
+        for declaration in this.declarations {
+            let first = this.source.Line(declaration.extent.start);
+
+            if previous.IsNone() || previous.Unwrap() + 1 != first { blocks.PushBack(Vector<&ASTUseDeclaration>()); }
+            blocks.Back().Unwrap().PushBack(declaration);
+            previous = if this.RestOf(declaration.extent.end).Empty() { Some(this.source.Line(declaration.extent.end)) } else { None };
+        }
+
+        blocks
+    }
+
+    pub fn Brings(&this, module: &String, name: &String) -> bool {
+        for declaration in this.unit.declarations {
+            if declaration.kind == ASTDeclarationKind::Use {
+                if IsBrought(declaration as &ASTUseDeclaration, module, name) { return true; }
+            } else if declaration.extent.file == this.file && &NameOf(declaration) == name {
+                return true;
+            }
+        }
+
+        if this.project.ModuleName(&this.source.path) == module { return true; }
+
+        for folder in this.project.Includes() {
+            let Some(prelude) = this.project.UnitOf(&FileKey(&Path(folder).Join("std").Join("prelude").Join("Entry.zir").ToString())) else { continue; };
+            if prelude.uses.Iter().Any(|declaration| IsBrought(declaration, module, name)) { return true; }
+        }
+
+        false
+    }
+
+    pub fn IsLoaded(&this, module: &str) -> bool {
+        for folder in this.project.Includes() {
+            if this.project.UnitOf(&FileKey(&Path(folder).Join(module.Replace("::", "/")).Join("Entry.zir").ToString())).IsSome() { return true; }
+        }
+
+        false
+    }
+
+    pub fn Add(&this, wanted: &Vector<UseName>, edits: &mut EditSet) {
+        let mut missing = Vector<UseName>();
+
+        for name in wanted {
+            if this.Brings(&name.module, &name.name) || missing.Iter().Any(|other| other.module == name.module && other.name == name.name) { continue; }
+            missing.PushBack(name.Copy());
+        }
+
+        missing.SortBy(|left, right| left.IsBefore(right));
+
+        while !missing.Empty() {
+            let mut group = Vector<UseName>();
+            let mut rest = Vector<UseName>();
+            for name in missing { if name.module == missing[0].module { group.PushBack(name.Copy()); } else { rest.PushBack(name.Copy()); } }
+            if !this.ExtendUse(&group, edits) { this.InsertUse(&group, edits); }
+            missing = rest;
+        }
+    }
+
+    fn ExtendUse(&this, group: &Vector<UseName>, edits: &mut EditSet) -> bool {
+        for declaration in this.declarations {
+            let names = NamesOfUse(declaration);
+            if names.Iter().Any(|name| name.module != group[0].module || name.IsAlone()) { continue; }
+            edits.Replace(this.file, declaration.extent.start, declaration.extent.end, UseLines(&(names + group))[0].Copy());
+            return true;
+        }
+
+        false
+    }
+
+    fn InsertUse(&this, group: &Vector<UseName>, edits: &mut EditSet) {
+        let line = UseLines(group)[0].Copy();
+        let blocks = this.Blocks();
+
+        if blocks.Empty() {
+            let offset = this.HeaderEnd();
+            let blank = offset as usize >= this.source.text.Length() || this.source.text[offset as usize] == b'\n' || this.source.text[offset as usize] == b'\r';
+            edits.Insert(this.file, offset, line + this.newline + (if blank { String() } else { this.newline.Copy() }));
+            return;
+        }
+
+        for declaration in blocks[0] {
+            if group[0].IsBefore(&NamesOfUse(declaration)[0]) {
+                edits.Insert(this.file, declaration.extent.start, line + this.newline);
+                return;
+            }
+        }
+
+        let last = blocks[0].Back().Unwrap().extent;
+        if this.RestOf(last.end).Empty() { edits.Insert(this.file, last.end, this.newline + line); } else { edits.Insert(this.file, last.start, line + this.newline); }
+    }
+
+    fn HeaderEnd(&this) -> u32 {
+        if !this.source.LineText(0).Strip().StartsWith("/*") { return 0; }
+        let Some(end) = this.source.text.Find("*/") else { return 0; };
+        let mut line = this.source.Line(end as u32) + 1;
+        if !this.source.LineText(line - 1).Strip().EndsWith("*/") || !this.IsBlank(line) { return 0; }
+        while this.IsBlank(line) { line += 1; }
+        this.source.Offset(line, 0)
+    }
+
+    fn IsBlank(&this, line: usize) -> bool {
+        let start = this.source.Offset(line, 0) as usize;
+        start < this.source.text.Length() && this.source.LineText(line).Strip().Empty()
+    }
+
+    fn RemoveLines(&this, first: u32, last: u32, edits: &mut EditSet) {
+        let rest = this.RestOf(last);
+
+        if !rest.Empty() && !rest.StartsWith("//") {
+            edits.Remove(this.file, first, last);
+            return;
+        }
+
+        let line = this.source.Line(first);
+        let mut next = this.source.Line(last) + 1;
+        if (line == 0 || this.IsBlank(line - 1)) && this.IsBlank(next) { next += 1; }
+        edits.Remove(this.file, first, this.source.Offset(next, 0));
+    }
+
+    pub fn Remove(&this, span: SourceSpan, edits: &mut EditSet) -> bool {
+        for declaration in this.declarations {
+            let names = NamesOfUse(declaration);
+            if !names.Iter().Any(|name| name.span.start == span.start) { continue; }
+            let mut kept = Vector<UseName>();
+            for name in names { if name.span.start != span.start { kept.PushBack(name.Copy()); } }
+
+            if kept.Empty() {
+                this.RemoveLines(declaration.extent.start, declaration.extent.end, edits);
+            } else {
+                edits.Replace(this.file, declaration.extent.start, declaration.extent.end, UseLines(&kept).Join(&this.newline));
+            }
+
+            return true;
+        }
+
+        false
+    }
+
+    pub fn Organize(&this, unused: &Vector<u32>, edits: &mut EditSet) {
+        for block in this.Blocks() {
+            let mut names = Vector<UseName>();
+            let (start, end) = (block[0].extent.start, block.Back().Unwrap().extent.end);
+            for declaration in block { for name in NamesOfUse(declaration) { if !unused.Contains(&name.span.start) { names.PushBack(name.Copy()); } } }
+
+            if names.Empty() {
+                this.RemoveLines(start, end, edits);
+                continue;
+            }
+
+            let text = UseLines(&names).Join(&this.newline);
+            if text != TextOf(SourceSpan { file: this.file, start: start, end: end }) { edits.Replace(this.file, start, end, text); }
+        }
+    }
+}
+
+fn IsBrought(declaration: &ASTUseDeclaration, module: &String, name: &String) -> bool {
+    for item in declaration.items {
+        if item.glob { if &item.path.Join("::") == module { return true; } } else if &item.alias == name { return true; }
+    }
+
+    false
+}

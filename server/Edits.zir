@@ -1,0 +1,67 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::map::Map;
+use server::Protocol::{Object, Put, Text, UriOf};
+use server::View::RangeOf;
+use src::Source::{SourceSpan, Sources};
+
+pub class Edit {
+    pub span: SourceSpan,
+    pub text: String;
+
+    Edit(&mut this, span: SourceSpan, text: String) {
+        (this.span, this.text) = (span, text);
+    }
+}
+
+pub class EditSet {
+    pub edits = Vector<Edit>();
+
+    EditSet(&mut this) {}
+
+    pub fn Replace(&mut this, file: u32, start: u32, end: u32, text: String) {
+        this.edits.PushBack(Edit(SourceSpan { file: file, start: start, end: end }, text));
+    }
+
+    pub fn Insert(&mut this, file: u32, offset: u32, text: String) {
+        this.Replace(file, offset, offset, text);
+    }
+
+    pub fn Remove(&mut this, file: u32, start: u32, end: u32) {
+        this.Replace(file, start, end, String());
+    }
+
+    pub fn Empty(&this) -> bool {
+        this.edits.Empty()
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut files = Map<String, Vector<Json>>();
+
+        for edit in this.edits {
+            let file = Sources().File(edit.span.file).Unwrap();
+            let mut change = Object("range", RangeOf(edit.span));
+            Put(&mut change, "newText", Text(if file.text.Contains("\r\n") { edit.text.Replace("\r\n", "\n").Replace("\n", "\r\n") } else { edit.text.Copy() }));
+            files.GetOrInsert(UriOf(&file.path), Vector<Json>()).PushBack(change);
+        }
+
+        let mut changes = Map<String, Json>();
+        for (uri, edits) in files { changes[uri.Copy()] = Json::Array(edits.Copy()); }
+        Object("changes", Json::Object(changes))
+    }
+}

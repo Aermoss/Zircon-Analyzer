@@ -1,0 +1,497 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::atom::AtomicLoad32;
+use std::json::Json;
+use std::set::Set;
+use server::Analyzer::{FileKey, Project};
+use server::Catalog::{EnumerationMembers, ExportedItems, ModuleName};
+use server::Collector::{Collector, RANK_BUILTIN};
+use server::ImportPlan::ImportPlan;
+use server::Items::*;
+use server::Protocol::{Answer, IntegerField, Object, Put};
+use server::View::PositionAt;
+use src::Parser::Place;
+use src::Source::{SourceFile, Sources};
+use src::Token::TokenType;
+use src::Unit::FocusedUnit;
+
+const PLACEHOLDER: &str = "zircon_completion_name";
+const RANK_KEYWORD: u32 = 760;
+const RANK_IMPORT: u32 = 900;
+const MAX_IMPORTS: usize = 80;
+const PRIMITIVES: &str = "bool char f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize void";
+const TYPE_INTRINSICS: &str = "size_of align_of offset_of type_id type_name";
+const CALL_INTRINSICS: &str = "caller_location volatile_read volatile_write slice construct take destruct";
+const ATTRIBUTES: &str = "align deprecated inline must_use nomangle packed track_caller";
+
+pub class CompletionCache {
+    pub key = String(),
+    pub text = String(),
+    pub start: usize = 0,
+    pub items = Vector<Unique<Item>>(),
+    pub plan: Option<Unique<ImportPlan>> = None,
+    pub named = false,
+    pub types = false,
+    pub patterns = false,
+    pub protocols = false,
+    pub called = false;
+
+    CompletionCache(&mut this) {}
+
+    pub fn Clear(&mut this) {
+        this.key = String();
+        this.text = String();
+        this.items.Clear();
+        this.plan = None;
+        (this.named, this.types, this.patterns, this.protocols, this.called) = (false, false, false, false, false);
+    }
+
+    pub fn Forget(&mut this, key: &String) {
+        if this.key != key { this.Clear(); }
+    }
+
+    pub fn Holds(&this, key: &String, text: &String, start: usize) -> bool {
+        this.start == start && this.key == key && this.text == text
+    }
+
+    pub fn Accepts(&this, kind: u8) -> bool {
+        if this.protocols { return kind == KIND_PROTOCOL; }
+        if this.patterns { return kind != KIND_FUNCTION && kind != KIND_PROTOCOL; }
+        !this.types || IsTypeKind(kind)
+    }
+}
+
+struct Word {
+    pub start: usize,
+    pub end: usize,
+    pub offset: usize,
+    pub joined: bool;
+
+    fn IsPart(byte: u8) -> bool {
+        byte.IsAsciiAlphanumeric() || byte == b'_'
+    }
+
+    pub fn At(text: &String, offset: usize) -> Word {
+        let (mut start, mut end) = (offset, offset);
+        while start > 0 && Word::IsPart(text[start - 1]) { start -= 1; }
+        while end < text.Length() && Word::IsPart(text[end]) { end += 1; }
+        let joined = end > offset && start == offset && !(offset > 0 && (text[offset - 1] == b'.' || text[offset - 1] == b':'));
+        if joined { end = offset; }
+        Word { start: start, end: end, offset: offset, joined: joined }
+    }
+
+    pub fn Replaced(&this, text: &String) -> String {
+        text.SubString(0, this.start) + PLACEHOLDER + (if this.joined { " " } else { "" }) + text.SubString(this.end)
+    }
+}
+
+pub fn Complete(project: &mut Project, path: &String, parameters: &Json, client: &Client, interrupt: &u32) -> Answer {
+    let Some(current) = project.TextOf(path) else { return Answer::Value(Json::Null); };
+    let file = SourceFile(path, current, 0);
+    let offset = file.Offset(IntegerField(parameters, "position.line").UnwrapOr(0) as usize, IntegerField(parameters, "position.character").UnwrapOr(0) as u32) as usize;
+    let word = Word::At(&file.text, offset);
+    if word.start < word.end && file.text[word.start].IsAsciiDigit() { return Answer::Value(Json::Null); }
+    let text = word.Replaced(&file.text);
+    let key = FileKey(path);
+    let cache = &mut project.completions;
+
+    if !cache.Holds(&key, &text, word.start) {
+        cache.Clear();
+        let mut source = CompletionSource(project, path, &text, word.start as u32);
+        if !source.Fill(cache, interrupt) { return Answer::Later; }
+        (cache.key, cache.text, cache.start) = (key.Copy(), text, word.start);
+    }
+
+    if cache.items.Empty() && !cache.named { return Answer::Value(Json::Null); }
+    Answer::Value(CompletionList(project, &file, &word, client, &key).Build())
+}
+
+class CompletionList {
+    project: &mut Project,
+    file: &SourceFile,
+    word: &Word,
+    client: &Client,
+    key: &String,
+    items = Vector<Json>(),
+    incomplete = false;
+
+    CompletionList(&mut this, project: &mut Project, file: &SourceFile, word: &Word, client: &Client, key: &String) {
+        (this.project, this.file, this.word, this.client, this.key) = (project, file, word, client, key);
+    }
+
+    fn RangeBetween(&this, start: usize, end: usize) -> Json {
+        let mut range = Object("start", PositionAt(this.file, start as u32));
+        Put(&mut range, "end", PositionAt(this.file, end as u32));
+        range
+    }
+
+    pub fn Build(&mut this) -> Json {
+        let cache = &this.project.completions;
+        let range = this.RangeBetween(this.word.start, this.word.end);
+        for item in cache.items { this.items.PushBack(item.ToJson(this.client, &range, cache.called)); }
+        if cache.named { this.AddImports(&range); }
+        let mut result = Object("isIncomplete", Json::Bool(this.incomplete));
+        Put(&mut result, "items", Json::Array(this.items.Copy()));
+        result
+    }
+
+    fn AddImports(&mut this, range: &Json) {
+        let prefix = this.file.Cut(this.word.start, this.word.offset - this.word.start).ToLower();
+        this.incomplete = true;
+        if prefix.Empty() { return; }
+        let cache = &this.project.completions;
+        let catalog = &this.project.catalog;
+        let mut known = Set<String>();
+        for item in cache.items { known.Insert(item.label.Copy()); }
+        let mut found = Vector<(u32, &Item)>();
+
+        for (key, items) in catalog.modules {
+            if key == this.key { continue; }
+
+            for item in items {
+                if !cache.Accepts(item.kind) { continue; }
+                let score = Closeness(&item.label, &prefix);
+                if score > 0 && !known.Contains(&item.label) { found.PushBack((score, &**item)); }
+            }
+        }
+
+        this.incomplete = !catalog.IsReady() || found.Length() > MAX_IMPORTS || prefix.Length() < 3;
+        found.SortBy(|left, right| left.0 > right.0 || (left.0 == right.0 && (left.1.label < right.1.label || (left.1.label == right.1.label && left.1.module < right.1.module))));
+        found.Truncate(MAX_IMPORTS);
+        for entry in found { this.AddImport(entry.1, entry.0, range); }
+    }
+
+    fn AddImport(&mut this, item: &Item, score: u32, range: &Json) {
+        let cache = &this.project.completions;
+        let Some(plan) = cache.plan.AsRef() else { return; };
+        let mut result = item.ToJson(this.client, range, cache.called);
+        let edit = plan.Edit(&item.module, &item.label);
+        let mut change = Object("range", this.RangeBetween(this.Original(edit.start), this.Original(edit.end)));
+        Put(&mut change, "newText", Json::Text(edit.text.Copy()));
+        let mut changes = Vector<Json>();
+        changes.PushBack(change);
+        Put(&mut result, "additionalTextEdits", Json::Array(changes));
+        Put(&mut result, "sortText", Json::Text("0" + (RANK_IMPORT + 50 - score).ToString()));
+        Put(&mut result, "detail", Json::Text("use " + item.module + "::" + item.label));
+        this.items.PushBack(result);
+    }
+
+    fn Original(&this, offset: u32) -> usize {
+        let offset = offset as usize;
+        if offset <= this.word.start { return offset; }
+        offset + (this.word.end - this.word.start) - PLACEHOLDER.Length() - (if this.word.joined { 1 } else { 0 })
+    }
+}
+
+fn IsTypeKind(kind: u8) -> bool {
+    kind == KIND_CLASS || kind == KIND_STRUCTURE || kind == KIND_ENUMERATION || kind == KIND_PROTOCOL
+}
+
+fn Closeness(name: &String, prefix: &String) -> u32 {
+    let lower = name.ToLower();
+    if lower == prefix { return 40; }
+    if lower.StartsWith(prefix) { return 30; }
+    if lower[0] != prefix[0] { return if prefix.Length() > 2 && lower.Contains(prefix) { 10 } else { 0 }; }
+    let mut matched: usize = 0;
+    for byte in lower.AsBytes() { if matched < prefix.Length() && *byte == prefix[matched] { matched += 1; } }
+    if matched == prefix.Length() { 5 } else { 0 }
+}
+
+pub fn EndsOperand(_type: TokenType) -> bool {
+    match _type {
+        TokenType::Identifier | TokenType::Integer | TokenType::Float | TokenType::String | TokenType::ByteString | TokenType::Character | TokenType::Byte | TokenType::True | TokenType::False |
+        TokenType::Null | TokenType::Undef | TokenType::This | TokenType::RightParen | TokenType::RightBracket | TokenType::QuestionMark => true,
+        _ => false
+    }
+}
+
+class CompletionSource {
+    project: &mut Project,
+    path: &String,
+    text: &String,
+    start: u32,
+    focused: Unique<FocusedUnit>,
+    index: usize = 0;
+
+    CompletionSource(&mut this, project: &mut Project, path: &String, text: &String, start: u32) {
+        (this.project, this.path, this.text, this.start) = (project, path, text, start);
+        this.focused = project.Focus(path, text);
+        let &tokens = this.focused.unit.tokens;
+        while this.index < tokens.Length() && (tokens[this.index].span.file != this.focused.file || tokens[this.index].span.start != start) { this.index += 1; }
+    }
+
+    fn Before(&this, count: usize) -> TokenType {
+        if this.index < count { TokenType::Unknown } else { this.focused.unit.tokens[this.index - count]._type }
+    }
+
+    fn After(&this) -> TokenType {
+        let &tokens = this.focused.unit.tokens;
+        if this.index + 1 < tokens.Length() { tokens[this.index + 1]._type } else { TokenType::EndOfFile }
+    }
+
+    fn IsName(&this) -> bool {
+        match this.Before(1) {
+            TokenType::Function | TokenType::Class | TokenType::Structure | TokenType::Enumeration | TokenType::Protocol | TokenType::Type | TokenType::Const | TokenType::Static | TokenType::For => true,
+            TokenType::Mut => this.Before(2) != TokenType::BitwiseAnd && this.Before(2) != TokenType::And && this.Before(2) != TokenType::Mul,
+            TokenType::Let => this.Before(2) != TokenType::If && this.Before(2) != TokenType::While && this.Before(2) != TokenType::And,
+            TokenType::Dot => (this.Before(2) == TokenType::Integer || this.Before(2) == TokenType::Float) && this.Before(3) != TokenType::Dot,
+            TokenType::Integer | TokenType::Float | TokenType::TwoDot => this.focused.unit.tokens[this.index - 1].span.end == this.start && this.Before(1) != TokenType::TwoDot,
+            _ => false
+        }
+    }
+
+    pub fn Fill(&mut this, cache: &mut CompletionCache, interrupt: &u32) -> bool {
+        let &tokens = this.focused.unit.tokens;
+        if this.index >= tokens.Length() || tokens[this.index]._type != TokenType::Identifier || this.IsName() { return true; }
+        let end = tokens[this.index].span.end as usize;
+        let next = if end < this.text.Length() { this.text[end] } else { 0 };
+        cache.called = next == b'(' || next == b'<' || (next == b':' && this.After() == TokenType::DoubleColon);
+
+        if let Some(first) = this.UseStart() {
+            cache.called = true;
+            this.FillUse(cache, first);
+            return true;
+        }
+
+        if this.Before(1) == TokenType::At {
+            for name in ATTRIBUTES.Split(' ') { cache.items.PushBack(Unique<Item>(name, KIND_KEYWORD)); }
+            return true;
+        }
+
+        if this.EndsBefore() {
+            this.FillAfterOperand(cache);
+            return true;
+        }
+
+        let cursor = tokens[this.index].span;
+        let mut collector = Collector(cursor, &this.focused.parser.places, PLACEHOLDER, None);
+        this.project.Follow(&mut *this.focused, cursor, &mut collector, interrupt);
+        if collector.items.Empty() && AtomicLoad32(interrupt) != 0 { return false; }
+        if !collector.qualified && collector.At(Place::Pattern) && !collector.At(Place::Expression) && !collector.named { return true; }
+        cache.items.Swap(&mut collector.items);
+        (cache.types, cache.patterns, cache.protocols) = (collector.TypesOnly(), collector.PatternsOnly(), collector.At(Place::Bound));
+        cache.named = collector.named && !collector.qualified;
+        if collector.named || !collector.qualified { this.AddKeywords(cache, &collector); }
+        if cache.named { cache.plan = Some(Unique<ImportPlan>(&this.focused.unit.tokens, this.focused.file)); }
+        if this.After() == TokenType::Colon { cache.called = true; }
+        true
+    }
+
+    fn EndsBefore(&this) -> bool {
+        if this.index == 0 || !EndsOperand(this.Before(1)) { return false; }
+        let &tokens = this.focused.unit.tokens;
+        let previous = tokens[this.index - 1];
+        if previous.span.file != this.focused.file || this.Before(2) == TokenType::At { return false; }
+        let file = Sources().File(this.focused.file).Unwrap();
+        file.Line(previous.span.start) == file.Line(this.start)
+    }
+
+    fn FillAfterOperand(&mut this, cache: &mut CompletionCache) {
+        let file = Sources().File(this.focused.file).Unwrap();
+        let line = file.Line(this.start);
+        let &tokens = this.focused.unit.tokens;
+        let mut first = this.index;
+        while first > 0 && tokens[first - 1].span.file == this.focused.file && file.Line(tokens[first - 1].span.start) == line { first -= 1; }
+
+        let names = match tokens[first]._type {
+            TokenType::Public | TokenType::Function | TokenType::Class | TokenType::Structure | TokenType::Enumeration | TokenType::Virtual | TokenType::Override => "where",
+            TokenType::For if this.Before(2) == TokenType::For || this.Before(1) == TokenType::RightParen => "in",
+            _ => "as"
+        };
+
+        cache.items.PushBack(Unique<Item>(names, KIND_KEYWORD));
+    }
+
+    fn UseStart(&this) -> Option<usize> {
+        let &tokens = this.focused.unit.tokens;
+        let mut index = this.index;
+
+        while index > 0 {
+            index -= 1;
+
+            match tokens[index]._type {
+                TokenType::Use => { return Some(index); },
+                TokenType::Identifier | TokenType::DoubleColon | TokenType::LeftBrace | TokenType::RightBrace | TokenType::Comma | TokenType::Mul | TokenType::As => {},
+                _ => { return None; }
+            }
+        }
+
+        None
+    }
+
+    fn FillUse(&mut this, cache: &mut CompletionCache, first: usize) {
+        if this.Before(1) == TokenType::As { return; }
+        let &tokens = this.focused.unit.tokens;
+        let mut path = Vector<String>();
+        let mut bases = Vector<usize>();
+        let mut leaves = Vector<(usize, String)>();
+        bases.PushBack(0);
+
+        for i in (first + 1)..tokens.Length() {
+            let base = *bases.Back().Unwrap();
+
+            match tokens[i]._type {
+                TokenType::Identifier => {
+                    if i == this.index { break; }
+                    path.PushBack(tokens[i].Text());
+                    if tokens[i + 1]._type != TokenType::DoubleColon { leaves.PushBack((base, tokens[i].Text())); }
+                },
+                TokenType::LeftBrace => { bases.PushBack(path.Length()); },
+                TokenType::RightBrace => {
+                    if bases.Length() > 1 { bases.PopBack(); }
+                    path.Truncate(*bases.Back().Unwrap());
+                },
+                TokenType::Comma => { path.Truncate(base); },
+                _ => {}
+            }
+        }
+
+        let base = *bases.Back().Unwrap();
+        let mut hidden = Set<String>();
+
+        for i in (this.index + 1)..tokens.Length() {
+            if tokens[i]._type != TokenType::Comma && tokens[i]._type != TokenType::Identifier { break; }
+            if tokens[i]._type == TokenType::Identifier { hidden.Insert(tokens[i].Text()); }
+        }
+
+        if path.Length() == base { for leaf in leaves { if leaf.0 == base && base > 0 { hidden.Insert(leaf.1.Copy()); } } }
+        let mut names = Set<String>();
+
+        for module in this.project.ModulesUnder(&path) {
+            let name = ModuleName(&module.name);
+            if hidden.Contains(&name) || !names.Insert(name.Copy()) { continue; }
+            let mut item = Unique<Item>(&name, KIND_MODULE);
+            item.rank = RANK_BUILTIN;
+            cache.items.PushBack(item);
+        }
+
+        if path.Empty() {
+            this.focused.Build(tokens[this.index].span);
+            for item in ExportedItems(&this.focused.unit) { if item.kind == KIND_ENUMERATION { this.Offer(cache, item, &hidden); } }
+        }
+
+        if let Some(unit) = this.project.OpenModule(&path, path.Length()) {
+            for item in ExportedItems(unit) { this.Offer(cache, item, &hidden); }
+        } else if !path.Empty() {
+            let owner = path.Back().Unwrap();
+            let unit = if path.Length() == 1 { this.focused.Build(tokens[this.index].span); Some(&this.focused.unit) } else { this.project.OpenModule(&path, path.Length() - 1) };
+            if let Some(unit) = unit { for item in EnumerationMembers(unit, owner) { this.Offer(cache, item, &hidden); } }
+        }
+    }
+
+    fn Offer(&this, cache: &mut CompletionCache, item: &Item, hidden: &Set<String>) {
+        if hidden.Contains(&item.label) || item.label == PLACEHOLDER { return; }
+        let mut copy = Unique<Item>(&item.label, item.kind, item.description.Copy());
+        (copy.call, copy.generics, copy.parameters, copy.deprecated, copy.overloads) = (item.call, item.generics.Copy(), item.parameters.Copy(), item.deprecated, item.overloads);
+        copy.documentation = item.documentation.Copy();
+        copy.rank = 500;
+        cache.items.PushBack(copy);
+    }
+
+    fn AddKeyword(&this, cache: &mut CompletionCache, name: &str, snippet: &str) {
+        for item in cache.items { if item.label == name { return; } }
+        let mut item = Unique<Item>(name, KIND_KEYWORD);
+        (item.snippet, item.rank) = (snippet.ToString(), RANK_KEYWORD);
+        cache.items.PushBack(item);
+    }
+
+    fn AddWords(&this, cache: &mut CompletionCache, names: &str) {
+        for name in names.Split(' ') { this.AddKeyword(cache, name, ""); }
+    }
+
+    fn AddBuiltins(&this, cache: &mut CompletionCache, names: &str, kind: u8, rank: u32) {
+        for name in names.Split(' ') {
+            let mut item = Unique<Item>(name, kind);
+            item.rank = rank;
+
+            if kind == KIND_FUNCTION {
+                item.call = CallKind::Arguments;
+                item.snippet = if names == TYPE_INTRINSICS { name + "<$1>()$0" } else if name == "caller_location" { name + "()$0" } else { name + "($1)$0" };
+            }
+
+            cache.items.PushBack(item);
+        }
+    }
+
+    fn AddKeywords(&this, cache: &mut CompletionCache, collector: &Collector) {
+        if collector.At(Place::Declaration) || collector.At(Place::Member) {
+            this.AddDeclarationWords(cache, collector.At(Place::Declaration));
+        }
+
+        if collector.At(Place::Else) {
+            this.AddKeyword(cache, "else", "else {\n    $0\n}");
+            this.AddKeyword(cache, "else if", "else if $1 {\n    $0\n}");
+        }
+
+        if collector.At(Place::Field) && this.Before(1) != TokenType::Public { this.AddWords(cache, "pub"); }
+        if collector.At(Place::In) { this.AddWords(cache, "in"); }
+
+        if collector.At(Place::Statement) {
+            this.AddKeyword(cache, "let", "let ${1:name} = $0;");
+            this.AddKeyword(cache, "while", "while $1 {\n    $0\n}");
+            this.AddKeyword(cache, "for", "for ${1:item} in $2 {\n    $0\n}");
+            this.AddKeyword(cache, "use", "use $0;");
+        }
+
+        if collector.At(Place::Condition) { this.AddKeyword(cache, "let", "let $1 = $0"); }
+
+        if collector.At(Place::Expression) || collector.At(Place::Statement) || collector.At(Place::Condition) {
+            this.AddKeyword(cache, "if", "if $1 {\n    $0\n}");
+            this.AddKeyword(cache, "match", "match $1 {\n    $0\n}");
+            this.AddKeyword(cache, "loop", "loop {\n    $0\n}");
+            this.AddKeyword(cache, "unsafe", "unsafe {\n    $0\n}");
+            this.AddWords(cache, "true false null undefined return break continue move");
+            this.AddBuiltins(cache, TYPE_INTRINSICS, KIND_FUNCTION, RANK_BUILTIN + 5);
+            this.AddBuiltins(cache, CALL_INTRINSICS, KIND_FUNCTION, RANK_BUILTIN + 5);
+            this.AddBuiltins(cache, PRIMITIVES, KIND_CLASS, RANK_BUILTIN + 50);
+        }
+
+        if collector.At(Place::Pattern) || collector.At(Place::Arm) { this.AddWords(cache, "mut true false"); }
+
+        if collector.TypesOnly() {
+            if !collector.At(Place::Bound) { this.AddBuiltins(cache, PRIMITIVES, KIND_CLASS, 650); }
+            this.AddKeyword(cache, "fn", "fn($1)$0");
+            if this.Before(1) == TokenType::BitwiseAnd || this.Before(1) == TokenType::And { this.AddWords(cache, "str"); }
+            if this.Before(1) == TokenType::BitwiseAnd || this.Before(1) == TokenType::And || this.Before(1) == TokenType::Mul { this.AddWords(cache, "mut"); }
+        } else if this.Before(1) == TokenType::BitwiseAnd {
+            this.AddWords(cache, "mut");
+        }
+    }
+
+    fn AddDeclarationWords(&this, cache: &mut CompletionCache, outer: bool) {
+        this.AddKeyword(cache, "fn", "fn ${1:Name}($2) {\n    $0\n}");
+        this.AddKeyword(cache, "const", "const ${1:NAME}: ${2:i32} = $0;");
+        this.AddKeyword(cache, "type", "type ${1:Name} = $0;");
+        this.AddWords(cache, "unsafe");
+        if this.Before(1) != TokenType::Public { this.AddWords(cache, "pub"); }
+
+        if !outer {
+            this.AddWords(cache, "virtual override");
+            return;
+        }
+
+        this.AddKeyword(cache, "class", "class ${1:Name} {\n    $0\n}");
+        this.AddKeyword(cache, "struct", "struct ${1:Name} {\n    $0\n}");
+        this.AddKeyword(cache, "enum", "enum ${1:Name} {\n    $0\n}");
+        this.AddKeyword(cache, "protocol", "protocol ${1:Name} {\n    $0\n}");
+        this.AddKeyword(cache, "static", "static ${1:name}: ${2:i32} = $0;");
+        this.AddKeyword(cache, "use", "use $0;");
+        if this.Before(1) == TokenType::Public { return; }
+        this.AddKeyword(cache, "extend", "extend ${1:Type} {\n    $0\n}");
+        this.AddKeyword(cache, "extern", "extern \"C\" {\n    $0\n}");
+    }
+}

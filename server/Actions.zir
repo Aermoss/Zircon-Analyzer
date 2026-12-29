@@ -1,0 +1,1167 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::ptr::SameObject;
+use server::Analyzer::{Diagnostic, FileKey, Range};
+use server::Edits::EditSet;
+use server::Imports::{Imports, UseName};
+use server::Protocol::{Field, IntegerField, Object, Put, Text, TextField};
+use server::Search::HoldsWord;
+use server::Symbols::ExportsOf;
+use server::Syntax::*;
+use server::View::{TextOf, View};
+use src::AST::*;
+use src::Index::{IsSameSpan, Reference, SemanticKind};
+use src::Lexer::Lexer;
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Token::TokenType;
+use src::Unit::Unit;
+
+const EXPORT_LIMIT: usize = 5;
+const PANIC_MODULE: &str = "std::panic";
+const PLACEHOLDER: &str = "Panic(\"Not implemented.\")";
+
+fn Quoted(message: &String) -> Vector<String> {
+    let parts = message.Split("'");
+    let mut names = Vector<String>();
+    let mut i: usize = 1;
+
+    while i < parts.Length() {
+        names.PushBack(parts[i].Copy());
+        i += 2;
+    }
+
+    names
+}
+
+fn IsLooser(expression: &ASTExpression) -> bool {
+    match expression.kind {
+        ASTExpressionKind::Binary | ASTExpressionKind::Cast | ASTExpressionKind::Range | ASTExpressionKind::Assignment | ASTExpressionKind::Unary | ASTExpressionKind::Lambda | ASTExpressionKind::Return | ASTExpressionKind::Break | ASTExpressionKind::Await => true,
+        ASTExpressionKind::If | ASTExpressionKind::Match | ASTExpressionKind::Block | ASTExpressionKind::While | ASTExpressionKind::Loop | ASTExpressionKind::For => true,
+        _ => false
+    }
+}
+
+fn Indented(text: &String) -> String {
+    text.Replace("\n", "\n    ").Replace("\n    \n", "\n\n").Replace("\n    \r\n", "\n\r\n")
+}
+
+fn DefaultText(_type: &String) -> Option<String> {
+    match _type {
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => Some("0".ToString()),
+        "f32" | "f64" => Some("0.0".ToString()),
+        "bool" => Some("false".ToString()),
+        "char" => Some("'\\0'".ToString()),
+        "&str" => Some("\"\"".ToString()),
+        "String" => Some("String()".ToString()),
+        _ if _type.StartsWith("Option<") => Some("None".ToString()),
+        _ if _type.StartsWith("Vector<") => Some(_type + "()"),
+        _ => None
+    }
+}
+
+fn IsClipped(diagnostic: &Diagnostic, span: SourceSpan) -> bool {
+    let range = Range::Of(span);
+    range.line == diagnostic.range.line && range.start == diagnostic.range.start && range.end == diagnostic.range.end
+}
+
+class Fixer {
+    view: &View,
+    unit: &Unit,
+    file: &SourceFile,
+    imports: Unique<Imports>,
+    echo = Json::Null,
+    offset: u32 = 0,
+    pub actions = Vector<Json>();
+
+    Fixer(&mut this, view: &View, unit: &Unit) {
+        (this.view, this.unit, this.file) = (view, unit, view.Source());
+        this.imports = Unique<Imports>(view.project, unit, view.file);
+    }
+
+    fn Offer(&mut this, title: &str, edits: &EditSet, preferred: bool) {
+        if edits.Empty() { return; }
+        let mut action = Object("title", Text(title));
+        let mut diagnostics = Vector<Json>();
+        diagnostics.PushBack(this.echo.Copy());
+        Put(&mut action, "kind", Text("quickfix"));
+        Put(&mut action, "diagnostics", Json::Array(diagnostics));
+        if preferred { Put(&mut action, "isPreferred", Json::Bool(true)); }
+        Put(&mut action, "edit", edits.ToJson());
+        this.actions.PushBack(action);
+    }
+
+    pub fn OfferOrganized(&mut this, diagnostics: &Vector<Diagnostic>) {
+        let mut unused = Vector<u32>();
+        for diagnostic in diagnostics { if diagnostic.message.StartsWith("Unused 'use'") { unused.PushBack(this.file.Offset(diagnostic.range.line as usize, diagnostic.range.start)); } }
+        let mut edits = EditSet();
+        this.imports.Organize(&unused, &mut edits);
+        if edits.Empty() { return; }
+        let mut action = Object("title", Text("Organize imports"));
+        Put(&mut action, "kind", Text("source.organizeImports"));
+        Put(&mut action, "edit", edits.ToJson());
+        this.actions.PushBack(action);
+    }
+
+    fn CanEdit(&this, file: u32) -> bool {
+        if file == this.view.file { return true; }
+        let Some(source) = Sources().File(file) else { return false; };
+        let Some(coverage) = this.view.root.files.Get(&FileKey(&source.path)) else { return false; };
+        !coverage.library
+    }
+
+    fn Nodes(&this) -> Vector<&ASTNode> {
+        NodesAt(this.unit, this.view.file, this.offset)
+    }
+
+    fn NodeOf<F: fn(&ASTNode) -> bool>(&this, diagnostic: &Diagnostic, accepts: &F) -> Option<&ASTNode> {
+        let mut found: Option<&ASTNode> = None;
+        for node in this.Nodes() { if node.span.start == this.offset && IsClipped(diagnostic, node.span) && accepts(node) { found = Some(node); } }
+        found
+    }
+
+    fn ExpressionOf(&this, diagnostic: &Diagnostic, kind: ASTExpressionKind) -> Option<&ASTExpression> {
+        Some(this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == kind)? as &ASTExpression)
+    }
+
+    fn Whole(&this, span: SourceSpan) -> SourceSpan {
+        let mut lexer = Lexer();
+        let tokens = lexer.Scan(this.view.file);
+        let (mut depth, mut missing, mut first) = (0usize, 0usize, 0usize);
+
+        for token in tokens {
+            if token.span.start < span.start { first += 1; }
+            if token.span.start < span.start || token.span.end > span.end { continue; }
+            if token._type == TokenType::LeftParen { depth += 1; }
+            if token._type != TokenType::RightParen { continue; }
+            if depth > 0 { depth -= 1; } else { missing += 1; }
+        }
+
+        if missing == 0 || missing > first { return span; }
+        SourceSpan { file: span.file, start: tokens[first - missing].span.start, end: span.end }
+    }
+
+    fn TokenEnd(&this, offset: usize) -> usize {
+        let mut lexer = Lexer();
+        let mut end: u32 = 0;
+        for token in lexer.Scan(this.view.file) { if token._type != TokenType::EndOfFile && token.span.end as usize <= offset { end = token.span.end; } }
+        end as usize
+    }
+
+    fn Wrapping(&this, mut span: SourceSpan) -> SourceSpan {
+        while this.IsWrapped(span) { span = SourceSpan { file: span.file, start: SpaceBefore(this.file, span.start as usize) as u32 - 1, end: SkipSpaces(this.file, span.end as usize) as u32 + 1 }; }
+        span
+    }
+
+    fn ParentsOf(&this, node: &ASTNode) -> Vector<&ASTNode> {
+        let mut finder = PathFinder(node);
+        finder.Unit(this.unit, this.view.file);
+        finder.path.Copy()
+    }
+
+    pub fn Fix(&mut this, diagnostic: &Diagnostic, echo: &Json) {
+        this.echo = echo.Copy();
+        this.offset = this.file.Offset(diagnostic.range.line as usize, diagnostic.range.start);
+        let message = &diagnostic.message;
+        let names = Quoted(message);
+
+        if message.StartsWith("Symbol '") { this.FixMissingSymbol(message, &names); }
+        else if message.Contains("' is private to '") { this.FixPrivateSymbol(&names[0], &names[1], false); }
+        else if message.EndsWith("' is private.") || message.Contains(" is private.") { this.FixPrivateMember(&names); }
+        else if message.StartsWith("Unused 'use'") { this.FixUnusedUse(); }
+        else if message.StartsWith("Unused variable '") { this.FixUnusedVariable(&names[0]); }
+        else if message.StartsWith("Unnecessary 'unsafe' block") { this.FixUnnecessaryUnsafe(diagnostic); }
+        else if message.EndsWith(" requires an 'unsafe' block.") { this.FixMissingUnsafe(diagnostic); }
+        else if message.EndsWith("' is immutable; declare it with 'let mut'.") { this.FixImmutable(diagnostic, &names[names.Length() - 2]); }
+        else if message.StartsWith("Cannot assign twice to immutable variable '") { this.FixImmutable(diagnostic, &names[0]); }
+        else if message == "Cannot assign to immutable value." || message == "Cannot take mutable reference to immutable value." || message.StartsWith("Cannot make an immutable reference refer") { this.FixImmutable(diagnostic, &String()); }
+        else { this.FixDeclaration(diagnostic, message, &names); }
+    }
+
+    fn FixDeclaration(&mut this, diagnostic: &Diagnostic, message: &String, names: &Vector<String>) {
+        if message.StartsWith("Non-exhaustive match on '") { this.FixMatch(diagnostic, names); }
+        else if message.StartsWith("Type '") && (message.Contains("' does not implement '") || message.Contains("' does not define associated type '")) { this.FixProtocol(diagnostic); }
+        else if message.Contains(" literal is missing fields without a default value: ") { this.FixMissingFields(diagnostic, names); }
+        else if message.StartsWith("Pattern does not mention field '") { this.FixRestPattern(diagnostic); }
+        else if message.StartsWith("Unnecessary type annotation") { this.FixAnnotation(diagnostic); }
+        else if message.StartsWith("Redundant cast.") { this.FixCast(diagnostic); }
+        else if message.EndsWith("so it must be marked 'override'.") { this.FixOverride(&names[0], true); }
+        else if message.EndsWith("is marked 'override' but does not override a virtual method.") { this.FixOverride(&names[0], false); }
+        else if message.Contains("' provides it, add '") { this.FixConformance(&names[0], &names[2]); }
+        else { this.FixExpression(diagnostic, message, names); }
+    }
+
+    fn FixExpression(&mut this, diagnostic: &Diagnostic, message: &String, names: &Vector<String>) {
+        if message.StartsWith("Expected '&") && names[0].StartsWith("&") { this.FixReference(diagnostic, &names[0]); }
+        else if message.StartsWith("Expected a value of type '()'") { this.FixDiscard(diagnostic); }
+        else if message == "Use '.Copy()' to copy a value." || message == "Unnecessary copy, the value is already a temporary." { this.FixCopyCall(diagnostic, message.StartsWith("Use")); }
+        else if message == "Cannot move out of this value, use '.Copy()' to copy it." { this.FixMove(diagnostic); }
+        else if message.StartsWith("A ';' after the ") { this.FixText("Remove the ';'", 1, ""); }
+        else if message.EndsWith("is not generic, remove the type arguments.") { this.FixTypeArguments(diagnostic); }
+        else if message == "Unreachable pattern." { this.FixUnreachable(diagnostic); }
+        else if message.EndsWith("write 'move' before its parameters.") { this.FixClosure(diagnostic); }
+        else if message.StartsWith("An 'Option' cannot be compared with 'null'") { this.FixNull(diagnostic); }
+        else if message.StartsWith("Irrefutable pattern in a 'let ... else'") { this.FixElse(diagnostic); }
+        else if message.StartsWith("The default value of field '") { this.FixDefault(diagnostic); }
+        else if message.StartsWith("Expected ';', found ") { this.FixText("Insert ';'", 0, ";"); }
+        else if message.StartsWith("'pub' has no meaning here") { this.FixPublic(); }
+        else if message.Contains("write '*' before it to assign") { this.FixAssignment(diagnostic); }
+    }
+
+    fn FixText(&mut this, title: &str, length: u32, text: &str) {
+        let mut edits = EditSet();
+        edits.Replace(this.view.file, this.offset, this.offset + length, text.ToString());
+        this.Offer(title, &edits, true);
+    }
+
+    fn NeedPanic(&this, edits: &mut EditSet) -> bool {
+        if !this.imports.IsLoaded(PANIC_MODULE) { return false; }
+        this.imports.Add(&PanicImport(), edits);
+        true
+    }
+
+    fn FixMissingSymbol(&mut this, message: &String, names: &Vector<String>) {
+        if message.Contains("' has a private one, declare it with 'pub'") {
+            this.FixPrivateSymbol(&names[0], &names[1], true);
+            return;
+        }
+
+        let mut modules = Vector<String>();
+
+        if message.Contains("' not found. It is in '") {
+            modules.PushBack(names[1].Copy());
+        } else if message.EndsWith("' not found.") {
+            modules = ExportsOf(this.view.project, &names[0]);
+        }
+
+        for i in 0..modules.Length() {
+            if i >= EXPORT_LIMIT { break; }
+            let mut wanted = Vector<UseName>();
+            let mut edits = EditSet();
+            wanted.PushBack(UseName(modules[i].Copy(), names[0].Copy(), this.EmptySpan()));
+            this.imports.Add(&wanted, &mut edits);
+            this.Offer("Add 'use " + modules[i] + "::" + names[0] + ";'", &edits, modules.Length() == 1);
+        }
+    }
+
+    fn EmptySpan(&this) -> SourceSpan {
+        SourceSpan { file: this.view.file, start: 0, end: 0 }
+    }
+
+    fn FixPrivateSymbol(&mut this, name: &String, module: &String, brings: bool) {
+        let mut edits = EditSet();
+
+        for (key, coverage) in this.view.root.files {
+            if coverage.library || &this.view.project.ModuleName(&coverage.path) != module { continue; }
+            let Some(unit) = this.view.project.UnitOf(key) else { continue; };
+
+            for declaration in unit.declarations {
+                let mut group = Vector<&ASTDeclaration>();
+                if declaration.kind == ASTDeclarationKind::Extern { group = MembersOf(declaration); } else { group.PushBack(declaration); }
+                for member in group { if &NameOf(member) == name && !member.exported && this.CanEdit(member.span.file) { edits.Insert(member.span.file, member.span.start, "pub ".ToString()); } }
+            }
+        }
+
+        if edits.Empty() { return; }
+
+        if brings {
+            let mut wanted = Vector<UseName>();
+            wanted.PushBack(UseName(module.Copy(), name.Copy(), this.EmptySpan()));
+            this.imports.Add(&wanted, &mut edits);
+        }
+
+        this.Offer("Declare '" + name + "' with 'pub' in '" + module + "'", &edits, true);
+    }
+
+    fn FixPrivateMember(&mut this, names: &Vector<String>) {
+        let name = &names[0];
+        let mut edits = EditSet();
+
+        for node in this.Nodes() {
+            if node.kind != ASTNodeKind::Expression && node.kind != ASTNodeKind::Pattern && node.kind != ASTNodeKind::Path { continue; }
+
+            for reference in this.ReferencesIn(node.span) {
+                if &TextOf(reference.span) != name { continue; }
+                let Some(definition) = this.view.project.DefinitionAt(reference.target) else { continue; };
+                if definition.owner.IsNone() { continue; }
+                edits = EditSet();
+                this.Publish(definition.declaration, name, &mut edits);
+            }
+        }
+
+        if edits.Empty() && names.Length() > 1 {
+            for known in this.view.index.types {
+                if known.name != names[1] || known.target.end == 0 { continue; }
+                let Some(definition) = this.view.project.DefinitionAt(known.target) else { break; };
+                for member in MembersOf(definition.declaration) { this.Publish(member, name, &mut edits); }
+                break;
+            }
+        }
+
+        this.Offer("Declare '" + name + "' with 'pub'", &edits, true);
+    }
+
+    fn Publish(&this, declaration: &ASTDeclaration, name: &String, edits: &mut EditSet) {
+        if &NameOf(declaration) != name || IsPublic(declaration) || !this.CanEdit(declaration.span.file) { return; }
+        if declaration.kind != ASTDeclarationKind::Field && declaration.kind != ASTDeclarationKind::Function && declaration.kind != ASTDeclarationKind::Constant { return; }
+        edits.Insert(declaration.span.file, if declaration.kind == ASTDeclarationKind::Field { declaration.name_span.start } else { declaration.span.start }, "pub ".ToString());
+    }
+
+    fn ReferencesIn(&this, span: SourceSpan) -> Vector<Reference> {
+        let mut result = Vector<Reference>();
+        let Some(references) = this.view.index.files.Get(&span.file) else { return result; };
+        for reference in references { if Encloses(span, reference.span) { result.PushBack(*reference); } }
+        result
+    }
+
+    fn FixUnusedUse(&mut this) {
+        let mut edits = EditSet();
+        this.imports.Remove(SourceSpan { file: this.view.file, start: this.offset, end: this.offset }, &mut edits);
+        this.Offer("Remove the unused 'use'", &edits, true);
+    }
+
+    fn FixUnusedVariable(&mut this, name: &String) {
+        let mut edits = EditSet();
+        let mut binding: Option<&ASTIdentifierPattern> = None;
+        let mut shorthand = false;
+
+        for node in this.Nodes() {
+            if node.kind != ASTNodeKind::Pattern { continue; }
+            let pattern = node as &ASTPattern;
+            if pattern.kind == ASTPatternKind::Or { return; }
+            if pattern.kind == ASTPatternKind::Field { shorthand = IsSameSpan((pattern as &ASTFieldPattern).pattern.span, pattern.span); }
+            if pattern.kind == ASTPatternKind::Identifier && &(pattern as &ASTIdentifierPattern).name == name { binding = Some(pattern as &ASTIdentifierPattern); }
+        }
+
+        let start = if let Some(binding) = binding { binding.span.end - name.Length() as u32 } else { this.offset };
+        if TextOf(SourceSpan { file: this.view.file, start: start, end: start + name.Length() as u32 }) != name { return; }
+        let hidden = "_" + name;
+        if this.Nodes().Iter().Any(|node| node.kind == ASTNodeKind::Declaration && (*node as &ASTDeclaration).kind == ASTDeclarationKind::Function && HoldsWord(&TextOf((*node as &ASTDeclaration).extent), &hidden)) { return; }
+        edits.Insert(this.view.file, start, if shorthand { name + ": _" } else { "_".ToString() });
+
+        if let Some(references) = this.view.index.files.Get(&this.view.file) {
+            for reference in references {
+                if reference.target.file == this.view.file && reference.target.start == start && reference.span.start != start { edits.Insert(this.view.file, reference.span.start, "_".ToString()); }
+            }
+        }
+
+        this.Offer("Rename '" + name + "' to '_" + name + "'", &edits, true);
+    }
+
+    fn FixUnnecessaryUnsafe(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::Block && (node as &ASTBlockExpression)._unsafe) else { return; };
+        let block = node as &ASTBlockExpression;
+        let text = &this.file.text;
+        let mut keyword = block.span.start as usize;
+
+        if !block.label.Empty() {
+            while keyword < block.span.end as usize && text[keyword] != b':' { keyword += 1; }
+            keyword = SkipSpaces(this.file, keyword + 1);
+        }
+
+        let open = SkipSpaces(this.file, keyword + 6);
+        if this.file.Cut(keyword, 6) != "unsafe" || open >= text.Length() || text[open] != b'{' { return; }
+        let mut edits = EditSet();
+        let parents = this.ParentsOf(block);
+        let inner = this.file.Cut(open + 1, block.span.end as usize - open - 2);
+
+        if !block.label.Empty() || !this.CanUnwrap(block, &parents, &inner) {
+            edits.Remove(this.view.file, keyword as u32, open as u32);
+        } else {
+            let mut body = Dedent(&inner.Strip());
+            if block.statements.Empty() && IsLooser(block.tail.Unwrap()) && this.IsTight(block, &parents) { body = "(" + body + ")"; }
+            let mut end = block.span.end;
+
+            if !block.statements.Empty() && block.tail.IsSome() && parents.Back().Unwrap().kind == ASTNodeKind::Statement && !(parents.Back().Unwrap() as &ASTExpressionStatement).semicolon { body += ";"; }
+            if body.EndsWith(";") && end < text.Length() as u32 && text[end as usize] == b';' { end += 1; }
+            edits.Replace(this.view.file, block.span.start, end, body);
+        }
+
+        this.Offer("Remove the unnecessary 'unsafe'", &edits, true);
+    }
+
+    fn CanUnwrap(&this, block: &ASTBlockExpression, parents: &Vector<&ASTNode>, inner: &String) -> bool {
+        if parents.Empty() || inner.Contains("//") { return false; }
+        if block.statements.Empty() { return block.tail.IsSome(); }
+        let parent = parents.Back().Unwrap();
+
+        for statement in block.statements {
+            if statement.kind != ASTStatementKind::Expression { return false; }
+        }
+
+        if parent.kind == ASTNodeKind::Statement { return (parent as &ASTStatement).kind == ASTStatementKind::Expression; }
+        if parent.kind != ASTNodeKind::Expression || (parent as &ASTExpression).kind != ASTExpressionKind::Block { return false; }
+        parent.span.start != block.span.start
+    }
+
+    fn IsTight(&this, node: &ASTNode, parents: &Vector<&ASTNode>) -> bool {
+        let parent = parents.Back().Unwrap();
+        if parent.kind != ASTNodeKind::Expression { return false; }
+        let expression = parent as &ASTExpression;
+
+        match expression.kind {
+            ASTExpressionKind::Unary | ASTExpressionKind::Binary | ASTExpressionKind::Cast | ASTExpressionKind::MemberAccess | ASTExpressionKind::TupleAccess | ASTExpressionKind::Try | ASTExpressionKind::Range | ASTExpressionKind::PackSplat | ASTExpressionKind::Await => true,
+            ASTExpressionKind::Call => SameNode((expression as &ASTCallExpression).expression, node),
+            ASTExpressionKind::IndexAccess => SameNode((expression as &ASTIndexAccessExpression).expression, node),
+            _ => false
+        }
+    }
+
+    fn FixMissingUnsafe(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression || node.kind == ASTNodeKind::Statement) else { return; };
+        let mut edits = EditSet();
+        let parents = this.ParentsOf(node);
+        let mut target = node;
+        let mut i = parents.Length();
+
+        while i > 0 && target.kind != ASTNodeKind::Statement {
+            i -= 1;
+            let parent = parents[i];
+
+            match parent.kind {
+                ASTNodeKind::Statement => {
+                    if (parent as &ASTStatement).kind == ASTStatementKind::Expression { target = parent; }
+                    break;
+                },
+                ASTNodeKind::Declaration => { break; },
+                ASTNodeKind::Expression => {
+                    match (parent as &ASTExpression).kind {
+                        ASTExpressionKind::Block | ASTExpressionKind::If | ASTExpressionKind::While | ASTExpressionKind::For | ASTExpressionKind::Range | ASTExpressionKind::Match | ASTExpressionKind::Lambda => { break; },
+                        _ => { target = parent; }
+                    }
+                },
+                _ => { return; }
+            }
+        }
+
+        let mut span = this.Whole(target.span);
+        if target.kind == ASTNodeKind::Expression { span = this.Wrapping(span); }
+        let text = TextOf(span);
+        let indentation = IndentationAt(this.file, span.start);
+        edits.Replace(this.view.file, span.start, span.end, if text.Contains("\n") { "unsafe {\n    " + indentation + Indented(&text) + "\n" + indentation + "}" } else { "unsafe { " + text + " }" });
+        this.Offer("Wrap in an 'unsafe' block", &edits, true);
+    }
+
+    fn IsWrapped(&this, span: SourceSpan) -> bool {
+        let (before, after) = (SpaceBefore(this.file, span.start as usize), SkipSpaces(this.file, span.end as usize));
+        if before < 2 || after >= this.file.text.Length() || this.file.text[before - 1] != b'(' || this.file.text[after] != b')' { return false; }
+        let outer = SpaceBefore(this.file, before - 1);
+        outer > 0 && !IsNameByte(this.file.text[outer - 1]) && this.file.text[outer - 1] != b'>' && this.file.text[outer - 1] != b')' && this.file.text[outer - 1] != b']'
+    }
+
+    fn RootOf(&this, expression: &ASTExpression) -> Option<&ASTPathExpression> {
+        match expression.kind {
+            ASTExpressionKind::Path => Some(expression as &ASTPathExpression),
+            ASTExpressionKind::TupleAccess => this.RootOf((expression as &ASTTupleAccessExpression).expression),
+            ASTExpressionKind::IndexAccess => this.RootOf((expression as &ASTIndexAccessExpression).expression),
+            ASTExpressionKind::MemberAccess => {
+                let access = expression as &ASTMemberAccessExpression;
+
+                for reference in this.view.index.At(this.view.file, access.member_span.start) {
+                    if reference._type != 0 && this.view.index.types[reference._type as usize].name.StartsWith("&") { return None; }
+                }
+
+                this.RootOf(access.expression)
+            },
+            _ => None
+        }
+    }
+
+    fn BindingOf(&this, diagnostic: &Diagnostic, name: &String) -> Option<Reference> {
+        if name.Empty() {
+            let mut place: Option<&ASTExpression> = None;
+            let mut reassigns = false;
+
+            if let Some(assignment) = this.ExpressionOf(diagnostic, ASTExpressionKind::Assignment) {
+                place = Some((assignment as &ASTAssignmentExpression).left);
+                reassigns = diagnostic.message.StartsWith("Cannot make");
+            } else if let Some(unary) = this.ExpressionOf(diagnostic, ASTExpressionKind::Unary) {
+                place = Some((unary as &ASTUnaryExpression).operand);
+            } else if let Some(access) = this.ExpressionOf(diagnostic, ASTExpressionKind::IndexAccess) {
+                place = Some(access);
+            }
+
+            let root = this.RootOf(place?)?;
+            if root.path.segments.Length() != 1 { return None; }
+
+            for reference in this.view.index.At(this.view.file, root.span.start) {
+                if reference.kind != SemanticKind::Local && reference.kind != SemanticKind::Parameter { continue; }
+                if !reassigns && reference._type != 0 && this.view.index.types[reference._type as usize].name.StartsWith("&") { return None; }
+                return Some(*reference);
+            }
+
+            return None;
+        }
+
+        let nodes = this.Nodes();
+        if nodes.Empty() || nodes[0].kind != ASTNodeKind::Declaration { return None; }
+
+        for reference in this.ReferencesIn((nodes[0] as &ASTDeclaration).extent) {
+            if (reference.kind != SemanticKind::Local && reference.kind != SemanticKind::Parameter) || &TextOf(reference.span) != name { continue; }
+            if reference.span.start >= this.offset && this.file.Line(reference.span.start) >= diagnostic.range.line as usize { return Some(reference); }
+        }
+
+        None
+    }
+
+    fn FixImmutable(&mut this, diagnostic: &Diagnostic, name: &String) {
+        let Some(reference) = this.BindingOf(diagnostic, name) else { return; };
+        if reference.target.end == 0 || reference.target.file != this.view.file { return; }
+        let (pattern, parameter) = FindBinding(this.unit, reference.target);
+        let mut edits = EditSet();
+        let title = "Declare '" + TextOf(reference.span) + "' with 'mut'";
+
+        if let Some(parameter) = parameter {
+            if !parameter.mutable { edits.Insert(this.view.file, parameter.name_span.start, "mut ".ToString()); }
+        } else if let Some(pattern) = pattern {
+            if pattern.mutable || pattern.reference { return; }
+            let shorthand = this.ParentsOf(pattern).Iter().Any(|node| node.kind == ASTNodeKind::Pattern && (*node as &ASTPattern).kind == ASTPatternKind::Field && IsSameSpan((*node as &ASTFieldPattern).pattern.span, node.span));
+            edits.Insert(this.view.file, pattern.span.start, if shorthand { pattern.name + ": mut " } else { "mut ".ToString() });
+        }
+
+        this.Offer(&title, &edits, true);
+    }
+
+    fn FixMatch(&mut this, diagnostic: &Diagnostic, names: &Vector<String>) {
+        let Some(node) = this.ExpressionOf(diagnostic, ASTExpressionKind::Match) else { return; };
+        let _match = node as &ASTMatchExpression;
+        let parents = this.ParentsOf(_match);
+        let discarded = !parents.Empty() && parents.Back().Unwrap().kind == ASTNodeKind::Statement && (parents.Back().Unwrap() as &ASTStatement).kind == ASTStatementKind::Expression;
+        let mut edits = EditSet();
+        if !discarded && !this.NeedPanic(&mut edits) { return; }
+        let body = if discarded { "{}" } else { PLACEHOLDER };
+        let mut patterns = Vector<String>();
+
+        if diagnostic.message.EndsWith("; add a '_' arm.") || !IsNameByte(names[1][0]) || names[1][0].IsAsciiDigit() {
+            patterns.PushBack("_".ToString());
+        } else {
+            for i in 1..names.Length() { patterns.PushBack(this.Qualified(&names[i], &names[0], _match)); }
+        }
+
+        let indentation = IndentationAt(this.file, _match.span.start);
+        let close = _match.span.end as usize - 1;
+        if this.file.text[close] != b'}' { return; }
+        let end = SpaceBefore(this.file, close);
+        let multiline = _match.arms.Empty() || this.file.Line(_match.arms[0].pattern.span.start) != this.file.Line(_match.span.start);
+        let mut text = if _match.arms.Empty() || this.file.text[end - 1] == b',' { "" } else { "," }.ToString();
+
+        for i in 0..patterns.Length() {
+            text += (if multiline { "\n" + indentation + "    " } else { " ".ToString() }) + patterns[i] + " => " + body;
+            if i + 1 < patterns.Length() { text += ","; }
+        }
+
+        if this.CommentsIn(&_match.arms, end, close) { return; }
+        text += if multiline { "\n" + indentation } else { " ".ToString() };
+        edits.Replace(this.view.file, end as u32, close as u32, text);
+        this.Offer(if patterns.Length() == 1 { "Add the missing arm" } else { "Add the missing arms" }, &edits, true);
+    }
+
+    fn CommentsIn(&this, arms: &Vector<&ASTMatchArm>, end: usize, close: usize) -> bool {
+        let start = if arms.Empty() { end } else { arms.Back().Unwrap().body.span.end as usize };
+        this.file.Cut(start, close - start).Contains("/")
+    }
+
+    fn Qualified(&this, pattern: &String, _type: &String, _match: &ASTMatchExpression) -> String {
+        let mut owner = _type.Copy();
+        while owner.StartsWith("&") { owner = owner.SubString(if owner.StartsWith("&mut ") { 5 } else { 1 }); }
+        if let Some(generic) = owner.Find('<') { owner = owner.SubString(0, generic); }
+        if !pattern.StartsWith(owner + "::") { return pattern.Copy(); }
+
+        for arm in _match.arms {
+            if arm.pattern.kind == ASTPatternKind::Identifier && this.view.index.At(this.view.file, arm.pattern.span.start).Iter().Any(|reference| reference.kind == SemanticKind::Member) { return pattern.SubString(owner.Length() + 2); }
+
+            let path = match arm.pattern.kind {
+                ASTPatternKind::Path => (arm.pattern as &ASTPathPattern).path,
+                ASTPatternKind::Variant => (arm.pattern as &ASTVariantPattern).path,
+                ASTPatternKind::Structure => (arm.pattern as &ASTStructurePattern).path,
+                _ => { continue; }
+            };
+
+            let text = TextOf(path.span);
+            let Some(last) = path.segments.Back() else { continue; };
+            return text.SubString(0, (last.span.start - path.span.start) as usize) + pattern.SubString(owner.Length() + 2);
+        }
+
+        for known in this.view.index.types {
+            if known.name != _type || known.target.end == 0 { continue; }
+            let module = this.view.project.ModuleName(&Sources().File(known.target.file).Unwrap().path);
+            if this.imports.Brings(&module, &owner) { break; }
+            return module + "::" + pattern;
+        }
+
+        pattern.Copy()
+    }
+
+    fn FixProtocol(&mut this, diagnostic: &Diagnostic) {
+        let mut owner: Option<&ASTDeclaration> = None;
+        for node in this.Nodes() { if node.kind == ASTNodeKind::Declaration && (IsTypeDeclaration(node as &ASTDeclaration) || (node as &ASTDeclaration).kind == ASTDeclarationKind::Extend) { owner = Some(node as &ASTDeclaration); } }
+        let Some(owner) = owner else { return; };
+        let mut edits = EditSet();
+        let mut wanted = Vector<UseName>();
+        let mut members = Vector<String>();
+        let mut unsupported = false;
+
+        for other in this.view.root.files[&this.view.key].diagnostics {
+            if other.range.line != diagnostic.range.line || other.range.start != diagnostic.range.start || !other.message.StartsWith("Type '") { continue; }
+            let names = Quoted(&other.message);
+
+            if other.message.Contains("' does not define associated type '") {
+                members.PushBack("type " + names[1] + " = ();");
+                continue;
+            }
+
+            if !other.message.Contains("' does not implement '") { continue; }
+            if other.message.Contains("; its '") { unsupported = true; }
+            this.AddRequirementImports(&names[2], &names[1], &mut wanted);
+
+            if names[1].Contains(") -> ") {
+                if !this.imports.IsLoaded(PANIC_MODULE) { return; }
+                wanted += PanicImport();
+                members.PushBack("pub " + this.Declared(&names[1]) + " {\n        " + PLACEHOLDER + "\n    }");
+            } else {
+                members.PushBack("pub " + this.Declared(&names[1]) + " {}");
+            }
+        }
+
+        if unsupported || members.Empty() || !this.AddMembers(owner, &members, &mut edits) { return; }
+        this.imports.Add(&wanted, &mut edits);
+        this.Offer("Implement the missing members", &edits, true);
+    }
+
+    fn Declared(&this, signature: &String) -> String {
+        if signature.StartsWith("unsafe ") { "unsafe fn " + signature.SubString(7) } else { "fn " + signature }
+    }
+
+    fn AddRequirementImports(&this, name: &String, signature: &String, wanted: &mut Vector<UseName>) {
+        for (id, references) in this.view.index.files {
+            let Some(unit) = this.view.project.UnitHolding(*id) else { continue; };
+
+            for declaration in unit.declarations {
+                if declaration.kind != ASTDeclarationKind::Protocol || declaration.extent.file != *id || &NameOf(declaration) != name { continue; }
+
+                for method in (declaration as &ASTProtocolDeclaration).methods {
+                    let start = signature.Find('(').UnwrapOr(0);
+                    if method.body.IsSome() || !signature.SubString(0, start).EndsWith(&method.name) { continue; }
+
+                    for reference in references {
+                        if !Encloses(method.extent, reference.span) || reference.target.end == 0 || (reference.kind != SemanticKind::Type && reference.kind != SemanticKind::Protocol) { continue; }
+                        let Some(definition) = this.view.project.DefinitionAt(reference.target) else { continue; };
+                        if definition.owner.IsSome() || definition.parameter.IsSome() || !definition.declaration.exported { continue; }
+                        let source = Sources().File(reference.target.file).Unwrap();
+                        wanted.PushBack(UseName(this.view.project.ModuleName(&source.path), NameOf(definition.declaration), reference.span));
+                    }
+                }
+            }
+        }
+    }
+
+    fn AddMembers(&this, owner: &ASTDeclaration, members: &Vector<String>, edits: &mut EditSet) -> bool {
+        let file = Sources().File(owner.extent.file).Unwrap();
+        let close = owner.extent.end as usize - 1;
+        if file.text[close] != b'}' || !this.CanEdit(owner.extent.file) { return false; }
+        let indentation = IndentationAt(file, owner.extent.start);
+        let mut end = SpaceBefore(file, close);
+        let mut separator = String();
+        let existing = MembersOf(owner);
+
+        if let Some(last) = existing.Back() {
+            let plain = last.kind == ASTDeclarationKind::Field || last.kind == ASTDeclarationKind::EnumerationMember || last.kind == ASTDeclarationKind::VariantMember;
+            let rest = file.Cut(last.extent.end as usize, close - last.extent.end as usize);
+
+            if plain && !rest.Contains(";") {
+                if rest.Contains("/") { return false; }
+                (end, separator) = (last.extent.end as usize, ";".ToString());
+            }
+        }
+
+        let body = "    " + members.Join("\n\n    ");
+        let lead = if existing.Empty() { "\n" } else { "\n\n" };
+        edits.Replace(owner.extent.file, end as u32, close as u32, separator + lead + indentation + body.Replace("\n", "\n" + indentation).Replace("\n" + indentation + "\n", "\n\n") + "\n" + indentation);
+        true
+    }
+
+    fn FixMissingFields(&mut this, diagnostic: &Diagnostic, names: &Vector<String>) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::Literal && (node as &ASTLiteral).kind == ASTLiteralKind::Structure) else { return; };
+        let literal = node as &ASTStructureLiteral;
+        let mut target: Option<SourceSpan> = None;
+        let Some(name) = NameSpanOf(literal.target) else { return; };
+        for reference in this.view.index.At(this.view.file, name.start) { if reference.kind == SemanticKind::Type { target = Some(if reference.target.end == 0 && reference._type != 0 { this.view.index.types[reference._type as usize].target } else { reference.target }); } }
+        let Some(target) = target else { return; };
+        let mut edits = EditSet();
+        let mut fields = Vector<String>();
+        let mut panics = false;
+
+        for i in 1..names.Length() {
+            let _type = this.FieldType(target, &names[i]);
+            let value = if let Some(_type) = _type { DefaultText(&_type) } else { None };
+            panics |= value.IsNone();
+            fields.PushBack(names[i] + ": " + value.UnwrapOr(PLACEHOLDER.ToString()));
+        }
+
+        if panics && !this.NeedPanic(&mut edits) { return; }
+        let close = literal.span.end as usize - 1;
+        let end = SpaceBefore(this.file, close);
+        if this.file.text[close] != b'}' || end == 0 { return; }
+        let last = this.TokenEnd(close);
+        let open = this.file.text[last - 1] == b'{';
+        let mut separated = this.file.text[last - 1] == b',';
+
+        if !open && !separated && last != end {
+            edits.Insert(this.view.file, last as u32, ",".ToString());
+            separated = true;
+        }
+
+        let multiline = this.file.Line(literal.span.start) != this.file.Line(close as u32);
+        let indentation = IndentationAt(this.file, literal.span.start);
+        let separator = if multiline { ",\n" + indentation + "    " } else { ", ".ToString() };
+        let mut text = if open { String() } else if separated { separator.SubString(1) } else { separator.Copy() };
+        if open { text = if multiline { "\n" + indentation + "    " } else { " ".ToString() }; }
+        text += fields.Join(&separator) + (if multiline { "\n" + indentation } else { " ".ToString() });
+        edits.Replace(this.view.file, end as u32, close as u32, text);
+        this.Offer("Fill in the missing fields", &edits, true);
+    }
+
+    fn FieldType(&this, target: SourceSpan, name: &String) -> Option<String> {
+        let definition = this.view.project.DefinitionAt(target)?;
+
+        for member in MembersOf(definition.declaration) {
+            if member.kind == ASTDeclarationKind::Field && &NameOf(member) == name { return Some((member as &ASTFieldDeclaration)._type?.ToString()); }
+        }
+
+        None
+    }
+
+    fn FixRestPattern(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Pattern && (node as &ASTPattern).kind == ASTPatternKind::Structure) else { return; };
+        let close = node.span.end as usize - 1;
+        let end = SpaceBefore(this.file, close);
+        if this.file.text[close] != b'}' || end == 0 { return; }
+        let last = this.TokenEnd(close);
+        let mut edits = EditSet();
+        let text = if this.file.text[last - 1] == b'{' || this.file.text[last - 1] == b',' { " .." } else { ", .." }.ToString();
+        if last == end { edits.Replace(this.view.file, end as u32, close as u32, text + " "); } else { edits.Insert(this.view.file, last as u32, text); }
+        this.Offer("Ignore the remaining fields with '..'", &edits, true);
+    }
+
+    fn FixAnnotation(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Type) else { return; };
+        let colon = SpaceBefore(this.file, node.span.start as usize);
+        if colon == 0 || this.file.text[colon - 1] != b':' { return; }
+        let mut edits = EditSet();
+        edits.Remove(this.view.file, SpaceBefore(this.file, colon - 1) as u32, node.span.end);
+        this.Offer("Remove the type annotation", &edits, true);
+    }
+
+    fn FixCast(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.ExpressionOf(diagnostic, ASTExpressionKind::Cast) else { return; };
+        let cast = node as &ASTCastExpression;
+        let before = SpaceBefore(this.file, cast.target.span.start as usize);
+        if before < 2 || this.file.Cut(before - 2, 2) != "as" { return; }
+        let mut edits = EditSet();
+        edits.Remove(this.view.file, SpaceBefore(this.file, before - 2) as u32, cast.target.span.end);
+        this.Offer("Remove the redundant cast", &edits, true);
+    }
+
+    fn FixOverride(&mut this, name: &String, adds: bool) {
+        let mut function: Option<&ASTFunctionDeclaration> = None;
+        for node in this.Nodes() { if node.kind == ASTNodeKind::Declaration && (node as &ASTDeclaration).kind == ASTDeclarationKind::Function { function = Some(node as &ASTFunctionDeclaration); } }
+        let Some(function) = function else { return; };
+        if &function.name != name { return; }
+        let start = function.span.start;
+        let header = this.file.Cut(start as usize, (function.name_span.start - start) as usize);
+        let mut edits = EditSet();
+
+        if !adds {
+            let Some(index) = header.Find("override ") else { return; };
+            edits.Remove(this.view.file, start + index as u32, start + index as u32 + 9);
+        } else if let Some(index) = header.Find("virtual ") {
+            edits.Replace(this.view.file, start + index as u32, start + index as u32 + 7, "override".ToString());
+        } else {
+            edits.Insert(this.view.file, start + (if header.StartsWith("pub ") { 4 } else { 0 }), "override ".ToString());
+        }
+
+        this.Offer(if adds { "Mark '" + name + "' with 'override'" } else { "Remove 'override' from '" + name + "'" }, &edits, true);
+    }
+
+    fn FixConformance(&mut this, _type: &String, _protocol: &String) {
+        let mut edits = EditSet();
+
+        for known in this.view.index.types {
+            if &known.name != _type || known.target.end == 0 { continue; }
+            let Some(definition) = this.view.project.DefinitionAt(known.target) else { return; };
+            if !this.CanEdit(known.target.file) || known.target.file != this.view.file && !IsPreludeProtocol(_protocol) { return; }
+            this.AddConformance(definition.declaration, _protocol, &mut edits);
+            break;
+        }
+
+        this.Offer("Add '" + _protocol + "' to the declaration of '" + _type + "'", &edits, true);
+    }
+
+    fn AddConformance(&this, declaration: &ASTDeclaration, _protocol: &String, edits: &mut EditSet) {
+        let mut last: Option<SourceSpan> = None;
+
+        match declaration.kind {
+            ASTDeclarationKind::Class => { for _type in (declaration as &ASTClassDeclaration).inherits { last = Some(_type.span); } },
+            ASTDeclarationKind::Structure => { for _type in (declaration as &ASTStructureDeclaration).protocols { last = Some(_type.span); } },
+            ASTDeclarationKind::Variant => { for _type in (declaration as &ASTVariantDeclaration).protocols { last = Some(_type.span); } },
+            ASTDeclarationKind::Enumeration => {
+                if let Some(underlying) = (declaration as &ASTEnumerationDeclaration).underlying_type { last = Some(underlying.span); }
+                for _type in (declaration as &ASTEnumerationDeclaration).protocols { last = Some(_type.span); }
+            },
+            _ => { return; }
+        }
+
+        if let Some(span) = last {
+            edits.Insert(span.file, span.end, ", " + _protocol);
+            return;
+        }
+
+        let file = Sources().File(declaration.span.file).Unwrap();
+        let mut end = declaration.name_span.end as usize;
+
+        if file.text[end] == b'<' {
+            let mut depth: usize = 0;
+
+            loop {
+                if file.text[end] == b'<' { depth += 1; }
+                if file.text[end] == b'>' && file.text[end - 1] != b'-' { depth -= 1; }
+                end += 1;
+                if depth == 0 || end >= file.text.Length() { break; }
+            }
+        }
+
+        edits.Insert(declaration.span.file, end as u32, ": " + _protocol);
+    }
+
+    fn FixReference(&mut this, diagnostic: &Diagnostic, prefix: &String) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression) else { return; };
+        let mut outer = node as &ASTExpression;
+        for other in this.Nodes() { if other.kind == ASTNodeKind::Expression && other.span.start == node.span.start && other.span.end == node.span.end { outer = other as &ASTExpression; break; } }
+        if prefix.EndsWith("*") && !this.ParentsOf(outer).Iter().Any(|parent| parent.kind == ASTNodeKind::Expression && (*parent as &ASTExpression).kind == ASTExpressionKind::Block && (*parent as &ASTBlockExpression)._unsafe) { return; }
+        let mut edits = EditSet();
+        let text = prefix + (if prefix.EndsWith("&mut") { " " } else { "" });
+
+        if IsLooser(outer) && outer.kind != ASTExpressionKind::Unary {
+            edits.Insert(this.view.file, this.Whole(outer.span).start, text + "(");
+            edits.Insert(this.view.file, outer.span.end, ")".ToString());
+        } else {
+            edits.Insert(this.view.file, this.Whole(outer.span).start, text);
+        }
+
+        this.Offer("Insert '" + prefix + "'", &edits, true);
+    }
+
+    fn FixDiscard(&mut this, diagnostic: &Diagnostic) {
+        let mut end: u32 = 0;
+        for node in this.Nodes() { if node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::Block { if let Some(tail) = (node as &ASTBlockExpression).tail { if tail.span.start == this.offset && IsClipped(diagnostic, tail.span) { end = tail.span.end; } } } }
+        if end == 0 { return; }
+        let whole = this.Wrapping(this.Whole(SourceSpan { file: this.view.file, start: this.offset, end: end }));
+        let mut edits = EditSet();
+        let parents = this.ParentsOf(this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression).Unwrap());
+
+        for parent in parents {
+            if parent.kind != ASTNodeKind::Expression || (parent as &ASTExpression).kind != ASTExpressionKind::Block || parent.span.start != this.offset || parent.span.end != end { continue; }
+            edits.Insert(this.view.file, whole.start, "{ ".ToString());
+            edits.Insert(this.view.file, whole.end, "; }".ToString());
+            break;
+        }
+
+        if edits.Empty() { edits.Insert(this.view.file, whole.end, ";".ToString()); }
+        this.Offer("Add ';' to discard the value", &edits, true);
+    }
+
+    fn FixCopyCall(&mut this, diagnostic: &Diagnostic, copies: bool) {
+        let mut call: Option<&ASTCallExpression> = None;
+
+        for node in this.Nodes() {
+            if node.kind != ASTNodeKind::Expression || (node as &ASTExpression).kind != ASTExpressionKind::Call || (node as &ASTCallExpression).arguments.Length() != 1 { continue; }
+            let candidate = node as &ASTCallExpression;
+            if (node.span.start == this.offset && IsClipped(diagnostic, node.span)) || (candidate.arguments[0].span.start == this.offset && IsClipped(diagnostic, candidate.arguments[0].span)) { call = Some(candidate); }
+        }
+
+        let Some(call) = call else { return; };
+        let argument = call.arguments[0];
+        let text = TextOf(this.Whole(argument.span));
+        let mut edits = EditSet();
+        let tight = copies || this.IsTight(call, &this.ParentsOf(call));
+        edits.Replace(this.view.file, call.span.start, call.span.end, (if tight && IsLooser(argument) { "(" + text + ")" } else { text }) + (if copies { ".Copy()" } else { "" }));
+        this.Offer(if copies { "Copy with '.Copy()'" } else { "Remove the unnecessary copy" }, &edits, true);
+    }
+
+    fn FixMove(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind != ASTExpressionKind::Block) else { return; };
+        let mut edits = EditSet();
+
+        if IsLooser(node as &ASTExpression) {
+            edits.Insert(this.view.file, this.Whole(node.span).start, "(".ToString());
+            edits.Insert(this.view.file, node.span.end, ").Copy()".ToString());
+        } else {
+            edits.Insert(this.view.file, node.span.end, ".Copy()".ToString());
+        }
+
+        this.Offer("Copy with '.Copy()'", &edits, true);
+    }
+
+    fn FixTypeArguments(&mut this, diagnostic: &Diagnostic) {
+        let mut span: Option<SourceSpan> = None;
+        let mut types: Option<SourceSpan> = None;
+
+        for node in this.Nodes() {
+            if node.span.start != this.offset || !IsClipped(diagnostic, node.span) { continue; }
+
+            if node.kind == ASTNodeKind::Path {
+                let segment = (node as &ASTPath).segments.Back().Unwrap();
+                if !segment.types.Empty() { (span, types) = (Some(segment.span), Some(segment.types.Back().Unwrap().span)); }
+            } else if node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::Call && (node as &ASTCallExpression).expression.kind == ASTExpressionKind::MemberAccess {
+                let access = (node as &ASTCallExpression).expression as &ASTMemberAccessExpression;
+                if !access.types.Empty() { (span, types) = (Some(access.member_span), Some(access.types.Back().Unwrap().span)); }
+            }
+        }
+
+        let (Some(name), Some(last)) = (span, types) else { return; };
+        let close = SkipSpaces(this.file, last.end as usize);
+        let start = SkipSpaces(this.file, name.end as usize);
+        if this.file.text[close] != b'>' || (this.file.text[start] != b'<' && this.file.text[start] != b':') { return; }
+        let mut edits = EditSet();
+        edits.Remove(this.view.file, name.end, close as u32 + 1);
+        this.Offer("Remove the type arguments", &edits, true);
+    }
+
+    fn FixUnreachable(&mut this, diagnostic: &Diagnostic) {
+        for node in this.Nodes() {
+            if node.kind != ASTNodeKind::Expression || (node as &ASTExpression).kind != ASTExpressionKind::Match { continue; }
+
+            for arm in (node as &ASTMatchExpression).arms {
+                if arm.pattern.span.start != this.offset || !IsClipped(diagnostic, arm.pattern.span) || (arm.pattern.kind == ASTPatternKind::Or && (arm.pattern as &ASTOrPattern).patterns[0].span.end == arm.pattern.span.end) { continue; }
+                let mut end = SkipSpaces(this.file, arm.body.span.end as usize);
+                let mut start = arm.pattern.span.start as usize;
+                let mut edits = EditSet();
+
+                if this.file.text[end] == b',' {
+                    end = SkipSpaces(this.file, end + 1);
+                } else {
+                    end = arm.body.span.end as usize;
+                    start = SpaceBefore(this.file, start);
+                    if this.file.text[start - 1] == b',' { start -= 1; }
+                }
+
+                if this.file.Cut(start, end - start).Contains("//") || this.file.text[end] == b'}' && this.file.text[end - 1] != b'}' && start == arm.pattern.span.start as usize { return; }
+                edits.Remove(this.view.file, start as u32, end as u32);
+                this.Offer("Remove the unreachable arm", &edits, true);
+                return;
+            }
+        }
+    }
+
+    fn FixClosure(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.NodeOf(diagnostic, &|node: &ASTNode| node.kind == ASTNodeKind::Expression || node.kind == ASTNodeKind::Statement) else { return; };
+        let mut finder = LambdaFinder();
+        let mut node = node;
+
+        if node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::Path {
+            let parents = this.ParentsOf(node);
+            if !parents.Empty() { node = *parents.Back().Unwrap(); }
+        }
+
+        if node.kind == ASTNodeKind::Expression { finder.Expression(node as &ASTExpression); } else if node.kind == ASTNodeKind::Statement { finder.Statement(node as &ASTStatement); }
+        if finder.found.Length() != 1 || finder.found[0].moves { return; }
+        let mut edits = EditSet();
+        edits.Insert(this.view.file, finder.found[0].span.start, "move ".ToString());
+        this.Offer("Write 'move' before the closure", &edits, true);
+    }
+
+    fn FixNull(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.ExpressionOf(diagnostic, ASTExpressionKind::Binary) else { return; };
+        let binary = node as &ASTBinaryExpression;
+        let value = if IsNull(binary.right) { binary.left } else { binary.right };
+        let text = TextOf(this.Whole(value.span));
+        let method = if binary.kind == ASTBinaryKind::Equal { ".IsNone()" } else { ".IsSome()" };
+        let mut edits = EditSet();
+        edits.Replace(this.view.file, this.Whole(binary.span).start, binary.span.end, (if IsLooser(value) { "(" + text + ")" } else { text }) + method);
+        this.Offer("Use '" + method + "'", &edits, true);
+    }
+
+    fn FixElse(&mut this, _diagnostic: &Diagnostic) {
+        for node in this.Nodes() {
+            if node.kind != ASTNodeKind::Statement || (node as &ASTStatement).kind != ASTStatementKind::Variable { continue; }
+            let _let = node as &ASTLetStatement;
+            if _let.pattern.span.start != this.offset || _let.else_body.IsNone() { continue; }
+            let body = _let.else_body.Unwrap().span;
+            let keyword = SpaceBefore(this.file, body.start as usize);
+            if keyword < 4 || this.file.Cut(keyword - 4, 4) != "else" { return; }
+            let mut edits = EditSet();
+            edits.Remove(this.view.file, SpaceBefore(this.file, keyword - 4) as u32, body.end);
+            this.Offer("Remove the 'else' block", &edits, true);
+            return;
+        }
+    }
+
+    fn FixDefault(&mut this, diagnostic: &Diagnostic) {
+        for node in this.Nodes() {
+            if node.kind != ASTNodeKind::Declaration || (node as &ASTDeclaration).kind != ASTDeclarationKind::Field { continue; }
+            let field = node as &ASTFieldDeclaration;
+            let Some(initializer) = field.initializer else { continue; };
+            if initializer.span.start != this.offset || !IsClipped(diagnostic, initializer.span) { continue; }
+            let mut _type = String();
+
+            if field._type.IsNone() {
+                for reference in this.view.index.At(this.view.file, field.name_span.start) { if reference.kind == SemanticKind::Field { _type = this.view.index.types[reference._type as usize].name.Copy(); } }
+                if _type.Empty() || _type.Contains("closure(") { return; }
+            }
+
+            let start = if let Some(known) = field._type { known.span.end } else { field.name_span.end };
+            let mut edits = EditSet();
+            edits.Replace(this.view.file, start, field.extent.end, if _type.Empty() { String() } else { ": " + _type });
+            this.Offer("Remove the default value", &edits, true);
+        }
+    }
+
+    fn FixPublic(&mut this) {
+        for node in this.Nodes() {
+            if node.kind != ASTNodeKind::Declaration || !this.file.Cut((node as &ASTDeclaration).extent.start as usize, 4).StartsWith("pub ") { continue; }
+            let start = (node as &ASTDeclaration).extent.start;
+            let mut edits = EditSet();
+            edits.Remove(this.view.file, start, start + 4);
+            this.Offer("Remove 'pub'", &edits, true);
+            return;
+        }
+    }
+
+    fn FixAssignment(&mut this, diagnostic: &Diagnostic) {
+        let Some(node) = this.ExpressionOf(diagnostic, ASTExpressionKind::Assignment) else { return; };
+        let left = (node as &ASTAssignmentExpression).left;
+        let Some(name) = NameSpanOf(left) else { return; };
+
+        for reference in this.view.index.At(this.view.file, name.start) {
+            if reference._type == 0 || !this.view.index.types[reference._type as usize].name.StartsWith("&mut ") { continue; }
+            let mut edits = EditSet();
+            edits.Insert(this.view.file, this.Whole(left.span).start, "*".ToString());
+            this.Offer("Write '*' before it", &edits, true);
+            return;
+        }
+    }
+}
+
+class PathFinder: Walker {
+    target: &ASTNode,
+    pub path = Vector<&ASTNode>(),
+    found = false;
+
+    PathFinder(&mut this, target: &ASTNode): Walker() {
+        this.target = target;
+    }
+
+    pub override fn Enter(&mut this, node: &ASTNode) -> bool {
+        if this.found { return false; }
+
+        if SameNode(node, this.target) {
+            (this.found, this.path) = (true, this.parents.Copy());
+            return false;
+        }
+
+        let span = if node.kind == ASTNodeKind::Declaration && (node as &ASTDeclaration).kind != ASTDeclarationKind::Parameter { (node as &ASTDeclaration).extent } else { node.span };
+        (node.kind == ASTNodeKind::Declaration && (node as &ASTDeclaration).kind == ASTDeclarationKind::Parameter) || Encloses(span, this.target.span)
+    }
+}
+
+class LambdaFinder: Walker {
+    pub found = Vector<&ASTLambdaExpression>();
+
+    LambdaFinder(&mut this): Walker() {}
+
+    pub override fn Enter(&mut this, node: &ASTNode) -> bool {
+        if node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::Lambda { this.found.PushBack(node as &ASTLambdaExpression); }
+        true
+    }
+}
+
+fn SameNode(left: &ASTNode, right: &ASTNode) -> bool {
+    SameObject(left, right)
+}
+
+fn IsNull(expression: &ASTExpression) -> bool {
+    expression.kind == ASTExpressionKind::Literal && (expression as &ASTLiteral).kind == ASTLiteralKind::Null
+}
+
+fn IsPreludeProtocol(name: &String) -> bool {
+    name == "Comparable" || name == "Equatable" || name == "Copyable" || name == "Hashable" || name == "Display"
+}
+
+fn PanicImport() -> Vector<UseName> {
+    let mut names = Vector<UseName>();
+    names.PushBack(UseName(PANIC_MODULE.ToString(), "Panic".ToString(), SourceSpan { file: 0, start: 0, end: 0 }));
+    names
+}
+
+fn Dedent(text: &String) -> String {
+    let mut lines = Vector<String>();
+    for line in text.Split('\n') { lines.PushBack(if line.StartsWith("    ") { line.SubString(4) } else { line.Copy() }); }
+    lines.Join("\n")
+}
+
+fn Accepts(only: Option<&Json>, kind: &str) -> bool {
+    let Some(only) = only else { return true; };
+    let Some(only) = only.AsArray() else { return true; };
+
+    for wanted in only {
+        let Some(wanted) = wanted.AsText() else { continue; };
+        if wanted.Empty() || kind == wanted || kind.StartsWith(wanted + ".") { return true; }
+    }
+
+    false
+}
+
+fn Touches(diagnostic: &Diagnostic, range: &Json) -> bool {
+    let (first, last) = (IntegerField(range, "start.line").UnwrapOr(0), IntegerField(range, "end.line").UnwrapOr(0));
+    let line = diagnostic.range.line as i64;
+    if line < first || line > last { return false; }
+    if line == first && (diagnostic.range.end as i64) < IntegerField(range, "start.character").UnwrapOr(0) { return false; }
+    line != last || diagnostic.range.start as i64 <= IntegerField(range, "end.character").UnwrapOr(0)
+}
+
+fn IsEcho(diagnostic: &Diagnostic, echo: &Json) -> bool {
+    let Some(message) = TextField(echo, "message") else { return false; };
+    message == &diagnostic.message && IntegerField(echo, "range.start.line").UnwrapOr(-1) == diagnostic.range.line as i64 && IntegerField(echo, "range.start.character").UnwrapOr(-1) == diagnostic.range.start as i64
+}
+
+pub fn CodeActions(view: &View, parameters: &Json) -> Json {
+    let Some(unit) = view.Syntax() else { return Json::Null; };
+    let Some(range) = Field(parameters, "range") else { return Json::Null; };
+    let diagnostics = &view.root.files[&view.key].diagnostics;
+    let only = Field(parameters, "context.only");
+    let organizes = only.IsSome() && Accepts(only, "source.organizeImports");
+    let mut chosen = Vector<(&Diagnostic, &Json)>();
+
+    if Accepts(only, "quickfix") {
+        if let Some(echoes) = Field(parameters, "context.diagnostics") {
+            if let Some(echoes) = echoes.AsArray() {
+                for diagnostic in diagnostics {
+                    if !Touches(diagnostic, range) { continue; }
+                    if let Some(echo) = echoes.Iter().Find(|echo| IsEcho(diagnostic, *echo)) { chosen.PushBack((diagnostic, echo)); }
+                }
+            }
+        }
+    }
+
+    if chosen.Empty() && !organizes { return Json::Array(Vector<Json>()); }
+    let mut fixer = Fixer(view, unit);
+    for pair in chosen { fixer.Fix(pair.0, pair.1); }
+    if organizes { fixer.OfferOrganized(diagnostics); }
+    let mut actions = Vector<Json>();
+    actions.Swap(&mut fixer.actions);
+    Json::Array(actions)
+}

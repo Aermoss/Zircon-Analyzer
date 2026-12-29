@@ -1,0 +1,276 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::atom::AtomicLoad32;
+use std::json::Json;
+use server::Analyzer::Project;
+use server::Collector::Collector;
+use server::Items::*;
+use server::Protocol::{Answer, IntegerField, Object, Put, Text};
+use src::HIR::HIRType;
+use src::Parser::Place;
+use src::Source::{SourceFile, SourceSpan};
+use src::Token::{Token, TokenType};
+
+class CallSite {
+    tokens: &Vector<Token>,
+    pub name: usize = 0,
+    pub open: usize = 0,
+    pub argument: usize = 0,
+    pub count: usize = 0,
+    pub closed = false;
+
+    CallSite(&mut this, tokens: &Vector<Token>) {
+        this.tokens = tokens;
+    }
+
+    pub fn Find(&mut this, mut index: usize) -> bool {
+        let limit = index;
+        let mut depth: usize = 0;
+
+        while index > 0 {
+            index -= 1;
+
+            match this.tokens[index]._type {
+                TokenType::RightParen | TokenType::RightBracket | TokenType::RightBrace => { depth += 1; },
+                TokenType::LeftParen | TokenType::LeftBracket | TokenType::LeftBrace if depth > 0 => { depth -= 1; },
+                TokenType::Semicolon if depth == 0 => { return false; },
+                TokenType::LeftBrace => { if !this.IsLiteral(index) { return false; } },
+                TokenType::LeftParen => {
+                    if let Some(name) = this.CalleeBefore(index) {
+                        (this.name, this.open) = (name, index);
+                        this.Count(limit);
+                        return true;
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        false
+    }
+
+    fn IsLiteral(&this, index: usize) -> bool {
+        index > 0 && index + 2 < this.tokens.Length() && (this.tokens[index - 1]._type == TokenType::Identifier || this.tokens[index - 1]._type == TokenType::Greater) &&
+        this.tokens[index + 1]._type == TokenType::Identifier && this.tokens[index + 2]._type == TokenType::Colon
+    }
+
+    fn CalleeBefore(&this, open: usize) -> Option<usize> {
+        let mut index = open;
+        if index == 0 { return None; }
+        index -= 1;
+
+        if this.tokens[index]._type == TokenType::Greater || this.tokens[index]._type == TokenType::RightShift {
+            let mut depth: usize = 0;
+
+            loop {
+                match this.tokens[index]._type {
+                    TokenType::Greater => { depth += 1; },
+                    TokenType::RightShift => { depth += 2; },
+                    TokenType::Less => { depth -= 1; },
+                    TokenType::Semicolon | TokenType::LeftBrace | TokenType::RightBrace => { return None; },
+                    _ => {}
+                }
+
+                if index == 0 { return None; }
+                index -= 1;
+                if depth == 0 { break; }
+            }
+        }
+
+        if this.tokens[index]._type != TokenType::Identifier { return None; }
+        if index > 0 && (this.tokens[index - 1]._type == TokenType::At || this.tokens[index - 1]._type == TokenType::Function) { return None; }
+        Some(index)
+    }
+
+    fn SkipTypes(&this, start: usize) -> usize {
+        let mut depth: usize = 0;
+
+        for i in start..this.tokens.Length() {
+            match this.tokens[i]._type {
+                TokenType::Less => { depth += 1; },
+                TokenType::Greater => { depth -= 1; },
+                TokenType::RightShift => { depth = if depth < 2 { 0 } else { depth - 2 }; },
+                TokenType::Identifier | TokenType::DoubleColon | TokenType::Comma | TokenType::BitwiseAnd | TokenType::Mut | TokenType::Mul | TokenType::LeftBracket | TokenType::RightBracket | TokenType::LeftParen | TokenType::RightParen => {},
+                _ => { return start; }
+            }
+
+            if depth > 0 { continue; }
+            if i + 1 < this.tokens.Length() && (this.tokens[i + 1]._type == TokenType::LeftParen || this.tokens[i + 1]._type == TokenType::DoubleColon || this.tokens[i + 1]._type == TokenType::LeftBrace) { return i; }
+            return start;
+        }
+
+        start
+    }
+
+    fn SkipClosure(&this, start: usize) -> usize {
+        let previous = this.tokens[start - 1]._type;
+        if previous != TokenType::LeftParen && previous != TokenType::Comma && previous != TokenType::Move { return start; }
+
+        for i in (start + 1)..this.tokens.Length() {
+            if this.tokens[i]._type == TokenType::BitwiseOr { return i; }
+            if this.tokens[i]._type == TokenType::Semicolon || this.tokens[i]._type == TokenType::LeftBrace { return start; }
+        }
+
+        start
+    }
+
+    fn Count(&mut this, limit: usize) {
+        let mut depth: usize = 0;
+        let mut index = this.open + 1;
+        let mut commas: usize = 0;
+        let mut empty = true;
+
+        while index < this.tokens.Length() {
+            if index == limit { this.argument = commas; }
+            let _type = this.tokens[index]._type;
+            if _type == TokenType::EndOfFile || _type == TokenType::Semicolon || (_type == TokenType::RightBrace && depth == 0) { break; }
+
+            match _type {
+                TokenType::LeftParen | TokenType::LeftBracket | TokenType::LeftBrace => { depth += 1; },
+                TokenType::RightParen if depth == 0 => {
+                    this.closed = true;
+                    break;
+                },
+                TokenType::RightParen | TokenType::RightBracket | TokenType::RightBrace => { if depth > 0 { depth -= 1; } },
+                TokenType::Comma if depth == 0 => {
+                    commas += 1;
+                    empty = true;
+                    index += 1;
+                    continue;
+                },
+                TokenType::BitwiseOr if depth == 0 => { index = this.SkipClosure(index); },
+                TokenType::Less if depth == 0 && this.tokens[index - 1]._type == TokenType::Identifier => { index = this.SkipTypes(index); },
+                _ => {}
+            }
+
+            empty = false;
+            index += 1;
+        }
+
+        if index < limit { this.argument = commas; }
+        this.count = if empty { commas } else { commas + 1 };
+    }
+}
+
+class SignatureListener: Collector {
+    site: &CallSite,
+    pub scores = Vector<isize>();
+
+    SignatureListener(&mut this, cursor: SourceSpan, places: &Vector<Place>, name: String, site: &CallSite): Collector(cursor, places, "", Some(name)) {
+        this.site = site;
+    }
+
+    pub override fn Settles(&this) -> bool {
+        this.items.Length() < 2 || this.site.count == 0
+    }
+
+    pub override fn Argue(&mut this, index: usize, _type: &HIRType) {
+        while this.scores.Length() < this.items.Length() { this.scores.PushBack(0); }
+
+        for i in 0..this.items.Length() {
+            let Some(function) = this.items[i].function else { continue; };
+            let position = index + (if !function.parameters.Empty() && function.parameters[0].name == "this" { 1 } else { 0 });
+            if position >= function.parameters.Length() { continue; }
+            let score = function.parameters[position]._type.ScoreParameter(_type);
+            this.scores[i] += if score == 0 { -500 } else { score as isize };
+        }
+    }
+
+    fn Rank(&this, index: usize) -> isize {
+        let length = this.items[index].parameters.Length();
+        let variadic = length > 0 && this.items[index].parameters[length - 1].StartsWith("...");
+        let score = if index < this.scores.Length() { this.scores[index] } else { 0 };
+        if length == this.site.count { return score + 200; }
+        if length > this.site.count || variadic { score } else { score - 100000 }
+    }
+
+    pub fn Best(&this) -> usize {
+        let mut best: usize = 0;
+        for i in 1..this.items.Length() { if this.Rank(i) > this.Rank(best) { best = i; } }
+        best
+    }
+}
+
+fn Units(text: &str) -> f64 {
+    let mut count: usize = 0;
+
+    for byte in text.AsBytes() {
+        if (*byte & 0xC0) != 0x80 { count += if *byte >= 0xF0 { 2 } else { 1 }; }
+    }
+
+    count as f64
+}
+
+fn SignatureJson(item: &Item) -> Json {
+    let mut label = item.label + item.generics + "(";
+    let mut parameters = Vector<Json>();
+
+    for i in 0..item.parameters.Length() {
+        if i != 0 { label += ", "; }
+        let mut range = Vector<Json>();
+        range.PushBack(Json::Number(Units(&label)));
+        label += item.parameters[i];
+        range.PushBack(Json::Number(Units(&label)));
+        parameters.PushBack(Object("label", Json::Array(range)));
+    }
+
+    label += ")";
+    if !item.description.Empty() { label += " -> " + item.description; }
+    let mut result = Object("label", Text(&label));
+    Put(&mut result, "parameters", Json::Array(parameters));
+    if !item.documentation.Empty() { Put(&mut result, "documentation", Text(&item.documentation)); }
+    result
+}
+
+pub fn SignatureHelp(project: &mut Project, path: &String, parameters: &Json, interrupt: &u32) -> Answer {
+    let Some(text) = project.TextOf(path) else { return Answer::Value(Json::Null); };
+    let file = SourceFile(path, text, 0);
+    let offset = file.Offset(IntegerField(parameters, "position.line").UnwrapOr(0) as usize, IntegerField(parameters, "position.character").UnwrapOr(0) as u32);
+    let mut focused = project.Focus(path, &file.text);
+    let &tokens = focused.unit.tokens;
+    let mut index: usize = 0;
+    let mut limit: usize = 0;
+
+    while index < tokens.Length() {
+        if tokens[index].span.file == focused.file && tokens[index]._type != TokenType::EndOfFile {
+            if tokens[index].span.end > offset { break; }
+            limit = index + 1;
+        }
+
+        index += 1;
+    }
+
+    let mut site = CallSite(tokens);
+    if !site.Find(limit) { return Answer::Value(Json::Null); }
+    let mut listener = SignatureListener(tokens[site.name].span, &focused.parser.places, tokens[site.name].Text(), &site);
+    project.Follow(&mut *focused, tokens[site.name].span, &mut listener, interrupt);
+
+    if listener.items.Empty() {
+        return if AtomicLoad32(interrupt) != 0 { Answer::Later } else { Answer::Value(Json::Null) };
+    }
+
+    let mut signatures = Vector<Json>();
+    for item in listener.items { signatures.PushBack(SignatureJson(&**item)); }
+    let best = listener.Best();
+    let &shown = listener.items[best].parameters;
+    let last = if shown.Empty() { 0 } else { shown.Length() - 1 };
+    let active = if site.argument > last && !shown.Empty() && shown[last].StartsWith("...") { last } else { site.argument };
+    let mut result = Object("signatures", Json::Array(signatures));
+    Put(&mut result, "activeSignature", Json::Number(best as f64));
+    Put(&mut result, "activeParameter", Json::Number(active as f64));
+    Answer::Value(result)
+}

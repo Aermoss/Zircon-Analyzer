@@ -1,0 +1,768 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::atom::AtomicLoad32;
+use std::file::{AbsolutePath, EntryKind, FileExists, FolderExists, ListFolder};
+use std::json::Json;
+use std::map::Map;
+use std::path::Path;
+use std::set::Set;
+use server::Catalog::{Catalog, ModuleFile, ModulesIn};
+use server::Completion::CompletionCache;
+use server::Protocol::{Object, Put, Text, UriOf};
+use server::Symbols::SymbolCache;
+use server::Syntax::{Definition, Definitions};
+use src::HIRLowerer::HIRLowerer;
+use src::Index::{CursorListener, Index, SemanticIndex};
+use src::Loader::Loader;
+use src::Logger::{Log, LogSeverity, Logger};
+use src::MIRLowerer::MIRLowerer;
+use src::Module::LibraryUse;
+use src::Preprocessor::Preprocessor;
+use src::Source::{PathKey, SourceSpan, Sources};
+use src::Target::TargetInfo;
+use src::Token::TokenType;
+use src::Unit::{FocusedUnit, Unit, UnitStore};
+
+const MAX_FOLDERS: usize = 2048;
+
+pub struct Range {
+    pub line: u32,
+    pub start: u32,
+    pub end: u32;
+
+    pub fn Of(span: SourceSpan) -> Range {
+        let file = Sources().File(span.file).Unwrap();
+        let line = file.Line(span.start);
+        let line_end = file.LineStart(line) + file.LineText(line).Length() as u32;
+        let end = if span.end < line_end { span.end } else { line_end };
+        let first = file.Units(span.start);
+        let last = if end > span.start { file.Units(end) } else { first + 1 };
+        Range { line: line as u32, start: first, end: last }
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut result = Object("start", this.Position(this.start));
+        Put(&mut result, "end", this.Position(this.end));
+        result
+    }
+
+    fn Position(&this, character: u32) -> Json {
+        let mut result = Object("line", Json::Number(this.line as f64));
+        Put(&mut result, "character", Json::Number(character as f64));
+        result
+    }
+}
+
+pub class Note {
+    pub path: String,
+    pub range: Range,
+    pub message: String;
+
+    Note(&mut this, path: &String, range: Range, message: &String) {
+        (this.path, this.range, this.message) = (path.Copy(), range, message.Copy());
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut location = Object("uri", Text(UriOf(&this.path)));
+        Put(&mut location, "range", this.range.ToJson());
+        let mut result = Object("location", location);
+        Put(&mut result, "message", Text(&this.message));
+        result
+    }
+}
+
+pub class Diagnostic {
+    pub range: Range,
+    pub severity: LogSeverity,
+    pub message: String,
+    pub notes: Vector<Note>;
+
+    Diagnostic(&mut this, range: Range, severity: LogSeverity, message: &String, notes: Vector<Note>) {
+        (this.range, this.severity, this.message, this.notes) = (range, severity, message.Copy(), notes);
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut result = Object("range", this.range.ToJson());
+        Put(&mut result, "severity", Json::Number(if this.severity == LogSeverity::Warning { 2.0 } else { 1.0 }));
+        Put(&mut result, "source", Text("zirconc"));
+        Put(&mut result, "message", Text(&this.message));
+        let mut tags = Vector<Json>();
+        if this.message.StartsWith("Unused ") || this.message.StartsWith("Unreachable ") { tags.PushBack(Json::Number(1.0)); }
+        if this.message.Contains("is deprecated") { tags.PushBack(Json::Number(2.0)); }
+        if !tags.Empty() && this.severity == LogSeverity::Warning { Put(&mut result, "tags", Json::Array(tags)); }
+        if this.notes.Empty() { return result; }
+        let mut related = Vector<Json>();
+        for note in this.notes { related.PushBack(note.ToJson()); }
+        Put(&mut result, "relatedInformation", Json::Array(related));
+        result
+    }
+}
+
+pub class Coverage {
+    pub path: String,
+    pub serial: usize,
+    pub id: u32,
+    pub library: bool,
+    pub diagnostics = Vector<Diagnostic>();
+
+    Coverage(&mut this, path: &String, serial: usize, id: u32, library: bool) {
+        (this.path, this.serial, this.id, this.library) = (path.Copy(), serial, id, library);
+    }
+
+    pub fn HasErrors(&this) -> bool {
+        this.diagnostics.Iter().Any(|diagnostic| diagnostic.severity == LogSeverity::Error)
+    }
+}
+
+pub class Root {
+    pub path: String,
+    pub key: String,
+    pub dirty = true,
+    pub covered = false,
+    pub clean = false,
+    pub sound = false,
+    pub size: usize = 0,
+    pub index: Option<Unique<Index>> = None,
+    pub files = Map<String, Coverage>(),
+    pub dependencies = Set<String>(),
+    pub fragments = Set<String>();
+
+    Root(&mut this, path: &String) {
+        (this.path, this.key) = (path.Copy(), PathKey(Path(path)));
+    }
+
+    pub fn DependsOn(&this, key: &String) -> bool {
+        this.files.Contains(key) || this.dependencies.Contains(key)
+    }
+
+    pub fn Covers(&this, key: &String) -> bool {
+        if let Some(file) = this.files.Get(key) { !file.library } else { false }
+    }
+
+    pub fn Reads(&this, key: &String) -> bool {
+        if let Some(file) = this.files.Get(key) { file.id != u32::MAX } else { false }
+    }
+
+    pub fn Includes(&this, key: &String) -> bool {
+        this.fragments.Contains(key)
+    }
+
+    pub fn Cover(&mut this) {
+        this.Clear();
+        (this.dirty, this.covered) = (false, true);
+    }
+
+    pub fn Shrink(&mut this) {
+        let Some(index) = &mut this.index else { return; };
+        index.texts.Clear();
+        index.types.Clear();
+        for (_, coverage) in this.files { if coverage.library { index.files.Remove(&coverage.id); } }
+    }
+
+    pub fn NeedsIndex(&this) -> bool {
+        !this.dirty && !this.covered && this.index.IsNone()
+    }
+
+    pub fn Clear(&mut this) {
+        this.index = None;
+        this.files.Clear();
+        this.dependencies.Clear();
+        this.fragments.Clear();
+    }
+}
+
+pub class Reach {
+    pub path: String,
+    pub key: String,
+    pub files = Set<String>(),
+    pub fragments = Set<String>();
+
+    Reach(&mut this, path: &String) {
+        (this.path, this.key) = (path.Copy(), FileKey(path));
+    }
+}
+
+pub class Project {
+    store: UnitStore,
+    pub catalog = Catalog(),
+    pub completions = CompletionCache(),
+    folder: Path,
+    pub include_paths = Vector<String>(),
+    defines = Set<String>(),
+    definitions = Map<u32, Unique<Definitions>>(),
+    pub symbols = SymbolCache(),
+    triple: String,
+    freestanding = false,
+    kept: Option<Set<String>> = None,
+    listed: Option<Vector<String>> = None,
+    nested = Set<String>(),
+    pub extras = Vector<Unique<Root>>();
+
+    Project(&mut this, base: &mut Project, texts: &Map<String, String>, changed: Set<String>) {
+        (this.store, this.folder, this.triple) = (UnitStore(&mut base.store, texts, changed), base.folder.Copy(), base.triple.Copy());
+        (this.include_paths, this.defines, this.freestanding) = (base.include_paths.Copy(), base.defines.Copy(), base.freestanding);
+        this.nested = base.nested.Copy();
+    }
+
+    Project(&mut this, texts: &Map<String, String>, folder: &String, include: &String, arguments: &Vector<String>) {
+        (this.store, this.folder, this.triple) = (UnitStore(texts), Path(folder), HostTriple());
+        this.include_paths.PushBack(folder.Copy());
+        this.include_paths.PushBack(include.Copy());
+        this.Configure(arguments);
+    }
+
+    fn Configure(&mut this, arguments: &Vector<String>) {
+        let mut debug = false;
+        let mut i: usize = 0;
+
+        while i < arguments.Length() {
+            let argument = arguments[i].Copy();
+            let next = if i + 1 < arguments.Length() { arguments[i + 1].Copy() } else { String() };
+
+            match argument {
+                "-target" => {
+                    this.triple = next;
+                    i += 1;
+                },
+                "-o" | "-l" | "-L" | "-march" | "-mcmodel" | "-package" | "--contents" => { i += 1; },
+                "-I" => {
+                    this.include_paths.PushBack(this.folder.Join(&next).Normalize().ToString());
+                    i += 1;
+                },
+                "-D" => {
+                    this.defines.Insert(next);
+                    i += 1;
+                },
+                "-g" | "--debug" => { debug = true; },
+                "-ffreestanding" => { this.freestanding = true; },
+                _ if argument.StartsWith("-I") => { this.include_paths.PushBack(this.folder.Join(argument.SubString(2)).Normalize().ToString()); },
+                _ if argument.StartsWith("-D") => { this.defines.Insert(argument.SubString(2)); },
+                _ => {}
+            }
+
+            i += 1;
+        }
+
+        TargetInfo::AddDefines(&this.triple, this.freestanding, debug, &mut this.defines);
+    }
+
+    pub fn Holds(&this, key: &String, text: &String) -> bool {
+        this.store.Holds(key, text)
+    }
+
+    pub fn Remove(&mut this, key: &String) {
+        this.store.Remove(key);
+        let mut i: usize = 0;
+        while i < this.extras.Length() { if this.extras[i].DependsOn(key) { this.extras.RemoveAt(i); } else { i += 1; } }
+        this.symbols.Remove(key);
+        this.completions.Forget(key);
+        this.catalog.Forget(key);
+    }
+
+    pub fn ForgetPaths(&mut this) {
+        this.extras.Clear();
+        this.listed = None;
+        this.store.ForgetPaths();
+        this.symbols.Forget();
+        this.completions.Clear();
+        this.catalog.Clear();
+    }
+
+    pub fn Drop(&mut this, key: &String) {
+        this.store.Drop(key);
+    }
+
+    pub fn Folder(&this) -> &Path {
+        &this.folder
+    }
+
+    pub fn Includes(&this) -> &Vector<String> {
+        &this.include_paths
+    }
+
+    pub fn UnitHolding(&this, file: u32) -> Option<&Unit> {
+        this.store.Holding(file)
+    }
+
+    pub fn DefinitionAt(&mut this, span: SourceSpan) -> Option<Definition> {
+        if span.end == 0 { return None; }
+        let serial = Sources().File(span.file)?.serial;
+
+        if !this.definitions.Contains(&span.file) || this.definitions[&span.file].serial != serial {
+            this.definitions[span.file] = Unique<Definitions>(this.UnitHolding(span.file)?, span.file, serial);
+        }
+
+        this.definitions[&span.file].At(span.start)
+    }
+
+    pub fn ModuleName(&this, path: &String) -> String {
+        let key = FileKey(path);
+        let (mut length, mut cut) = (0usize, 0usize);
+
+        for folder in this.include_paths {
+            let prefix = FileKey(folder);
+            if prefix.Length() > length && key.StartsWith(&prefix) && key.Length() > prefix.Length() && (key[prefix.Length()] == b'/' || key[prefix.Length()] == b'\\') { (length, cut) = (prefix.Length(), AbsolutePath(folder).UnwrapOr(Path(folder)).Text().Length() + 1); }
+        }
+
+        if length == 0 { return Path(path).Stem(); }
+        let full = AbsolutePath(path).UnwrapOr(Path(path)).ToString();
+        let mut name = full.SubString(full.CeilBoundary(cut)).Replace("\\", "/");
+        if name.EndsWith(".zir") { name = name.SubString(0, name.Length() - 4); }
+        if name.EndsWith("/Entry") { name = name.SubString(0, name.Length() - 6); }
+        name.Replace("/", "::").Replace("-", "_")
+    }
+
+    pub fn Texts(&this) -> &Map<String, String> {
+        this.store.texts
+    }
+
+    pub fn Explore(&mut this) {
+        if this.kept.IsNone() { this.kept = Some(this.store.Keys()); }
+    }
+
+    pub fn Settle(&mut this, used: &Set<String>) {
+        let Some(kept) = this.kept.AsRef() else { return; };
+        this.extras.Clear();
+        for key in this.store.Keys() { if !kept.Contains(key) && !used.Contains(key) { this.store.Drop(key); } }
+        (this.kept, this.listed) = (None, None);
+    }
+
+    pub fn IsExploring(&this) -> bool {
+        this.kept.IsSome()
+    }
+
+    pub fn IsLibrary(&this, key: &String) -> bool {
+        for path in this.include_paths {
+            for name in ["std", "vendor"] { if IsInside(key, &PathKey(Path(path).Join(name).Normalize())) { return true; } }
+        }
+
+        false
+    }
+
+    pub fn Exclude(&mut this, key: &String) {
+        if IsInside(key, &PathKey(this.folder.Normalize())) { this.nested.Insert(key.Copy()); }
+    }
+
+    pub fn Owns(&this, key: &String) -> bool {
+        for folder in this.nested { if IsInside(key, folder) { return false; } }
+        IsInside(key, &PathKey(this.folder.Normalize())) && !this.IsLibrary(key)
+    }
+
+    pub fn SourcePaths(&mut this) -> Vector<String> {
+        if let Some(paths) = this.listed.AsRef() { return paths.Copy(); }
+        let mut paths = Vector<String>();
+        let mut folders = Vector<Path>();
+        let mut next: usize = 0;
+        folders.PushBack(this.folder.Normalize());
+
+        while next < folders.Length() && next < MAX_FOLDERS {
+            let folder = folders[next].Copy();
+            next += 1;
+            let Ok(entries) = ListFolder(&folder) else { continue; };
+
+            for entry in entries {
+                let path = folder.Join(&entry.name);
+
+                if entry.kind == EntryKind::File {
+                    if entry.name.EndsWith(".zir") { paths.PushBack(path.ToString()); }
+                } else if entry.kind == EntryKind::Folder && !IsSkippedFolder(&entry.name) && !this.nested.Contains(&PathKey(&path)) && !this.IsLibrary(&PathKey(&path)) {
+                    folders.PushBack(path);
+                }
+            }
+        }
+
+        if this.IsExploring() { this.listed = Some(paths.Copy()); }
+        paths
+    }
+
+    pub fn Reach(&mut this, path: &String) -> Reach {
+        let loader = this.Load(path);
+        let mut reach = Reach(path);
+
+        for module in loader.modules {
+            for id in module.files { reach.files.Insert(FileKey(&Sources().File(id).Unwrap().path)); }
+        }
+
+        for key in loader.dependencies { if !loader.IsModule(key) { reach.fragments.Insert(key.Copy()); } }
+        reach
+    }
+
+    pub fn Mentions(&this, path: &String, word: &String) -> Vector<(String, u32, usize)> {
+        let mut mentions = Vector<(String, u32, usize)>();
+        let key = FileKey(path);
+        let Some(unit) = this.store.Get(&key) else { return mentions; };
+        let Some(id) = unit.files.Iter().Find(|file| FileKey(&Sources().File(*file).Unwrap().path) == key) else { return mentions; };
+        let sources = Sources().Count();
+        let mut preprocessor = Preprocessor();
+        preprocessor.texts = Some(this.store.texts);
+        (preprocessor.include_paths, preprocessor.defines) = (this.include_paths.Copy(), this.defines.Copy());
+
+        for token in preprocessor.Process(&Sources().File(*id).Unwrap().text.Copy(), path) {
+            if token._type != TokenType::Identifier || token.span.end - token.span.start != word.Length() as u32 || token.Text() != word { continue; }
+            let file = Sources().File(token.span.file).Unwrap();
+            mentions.PushBack((FileKey(&file.path), token.span.start, file.Line(token.span.start) + 1));
+        }
+
+        Sources().Release(sources, Sources().Count());
+        mentions
+    }
+
+    pub fn UnitOf(&this, key: &String) -> Option<&Unit> {
+        this.store.Get(key)
+    }
+
+    pub fn Open(&mut this, path: &String) -> Option<&Unit> {
+        Logger::Clear();
+
+        match this.store.Open(path, &this.include_paths, &this.defines) {
+            Ok(unit) => Some(unit),
+            Err(_) => None
+        }
+    }
+
+    fn Load(&mut this, path: &String) -> Unique<Loader> {
+        Logger::Clear();
+        let mut loader = Unique<Loader>(&mut this.store, this.include_paths.Copy(), this.defines.Copy());
+
+        if let Some(program) = loader.Open(path) {
+            if !this.freestanding { loader.AddRuntime(program.DeclaresFunction("Main")); }
+            loader.CheckIncludes();
+        }
+
+        loader
+    }
+
+    fn Lowerer(&this, loader: &Loader, interrupt: &u32) -> Unique<HIRLowerer> {
+        let library_folder = if this.freestanding { Path() } else { loader.PackageFolder("std".ToString()) };
+        let mut hir_lowerer = Unique<HIRLowerer>(TargetInfo::FromTriple(&this.triple), LibraryUse::Needed, library_folder);
+        hir_lowerer.interrupt = Some(interrupt);
+        hir_lowerer
+    }
+
+    pub fn Recover(&mut this, root: &mut Root, interrupt: &u32) -> bool {
+        let loader = this.Load(&root.path);
+        let sources = Sources().Count();
+        let recorder = SemanticIndex();
+        let mut hir_lowerer = this.Lowerer(&*loader, interrupt);
+        hir_lowerer.Lower(&loader.modules);
+        let finished = AtomicLoad32(interrupt) == 0;
+        if finished { root.index = Some(Unique<Index>(recorder.Finish(sources))); }
+        Sources().Release(sources, Sources().Count());
+        finished
+    }
+
+    pub fn Survey(&mut this, root: &mut Root, interrupt: &u32) -> bool {
+        let loader = this.Load(&root.path);
+        let sources = Sources().Count();
+        let recorder = SemanticIndex();
+        let mut hir_lowerer = this.Lowerer(&*loader, interrupt);
+        if AtomicLoad32(interrupt) == 0 { hir_lowerer.Lower(&loader.modules); }
+        let finished = AtomicLoad32(interrupt) == 0;
+
+        if finished {
+            let sound = !Logger::HasError();
+            this.Collect(root, &*loader, true, sources);
+            hir_lowerer.RecordUnused();
+            (root.index, root.sound) = (Some(Unique<Index>(recorder.Finish(sources))), sound);
+        }
+
+        Sources().Release(sources, Sources().Count());
+        finished
+    }
+
+    pub fn TextOf(&this, path: &String) -> Option<&String> {
+        this.store.texts.Get(FileKey(path))
+    }
+
+    pub fn ModulesUnder(&this, path: &Vector<String>) -> Vector<ModuleFile> {
+        let mut result = Vector<ModuleFile>();
+
+        for directory in this.include_paths {
+            let mut folder = Path(directory);
+            for name in path { folder = if FolderExists(folder.Join(name).Text()) { folder.Join(name) } else { folder.Join(name.Replace("_", "-")) }; }
+
+            for file in ModulesIn(&folder) {
+                if file.path.Empty() && !HoldsModules(folder.Join(&file.name), 1) { continue; }
+                result.PushBack(ModuleFile(file.path.Copy(), file.name.Copy()));
+            }
+        }
+
+        result
+    }
+
+    pub fn OpenModule(&mut this, path: &Vector<String>, count: usize) -> Option<&Unit> {
+        if count == 0 { return None; }
+        let file = Loader(&mut this.store, this.include_paths.Copy(), this.defines.Copy()).FileOf(path, count);
+        if file.Empty() { None } else { this.Open(&file) }
+    }
+
+    fn ModuleRoots(&this) -> Set<String> {
+        let mut roots = this.store.Imported();
+        roots.Insert("std".ToString());
+
+        for path in this.store.Paths() {
+            let name = this.ModuleName(path);
+            if let Some(end) = name.Find("::") { roots.Insert(name.SubString(0, end)); }
+        }
+
+        roots.Remove("vendor".ToString());
+        roots
+    }
+
+    fn ListCatalog(&mut this) -> bool {
+        let mut found = false;
+
+        for root in this.ModuleRoots() {
+            if !this.catalog.roots.Insert(root.Copy()) { continue; }
+            found = true;
+
+            for directory in this.include_paths {
+                let folder = Path(directory).Join(root);
+                if !FolderExists(folder.Text()) { continue; }
+                let entry = folder.Join("Entry.zir").ToString();
+                if FileExists(&entry) { this.catalog.waiting.PushBack(ModuleFile(entry, root.Copy())); }
+                this.catalog.List(&folder, root, 0);
+            }
+        }
+
+        found
+    }
+
+    pub fn Warm(&mut this) -> bool {
+        let Some(file) = this.catalog.waiting.PopBack() else { return this.ListCatalog(); };
+        let key = FileKey(&file.path);
+        let held = this.store.Get(&key).IsSome();
+        if let Some(unit) = this.Open(&file.path) { this.catalog.Add(key.Copy(), &file.path, &file.name, unit); }
+        if !held { this.store.Drop(&key); }
+        Logger::Clear();
+        true
+    }
+
+    pub fn Focus(&this, path: &String, text: &String) -> Unique<FocusedUnit> {
+        Unique<FocusedUnit>(&this.store, path, text, &this.include_paths, &this.defines)
+    }
+
+    pub fn Follow(&mut this, focused: &mut FocusedUnit, cursor: SourceSpan, listener: &mut CursorListener, interrupt: &u32) {
+        focused.Build(cursor);
+        this.store.focused = Some(focused);
+        let loader = this.Load(&focused.path);
+        this.store.focused = None;
+        let sources = Sources().Count();
+        let mut recorder = SemanticIndex();
+        (recorder.cursor, recorder.listener) = (cursor, Some(listener));
+        Logger::Get().errors += 1;
+
+        if AtomicLoad32(interrupt) == 0 {
+            let mut hir_lowerer = this.Lowerer(&*loader, interrupt);
+            hir_lowerer.Lower(&loader.modules);
+
+            if !SemanticIndex::Finished() && AtomicLoad32(interrupt) == 0 {
+                hir_lowerer.scope_manager.current = hir_lowerer.scope_manager.ScopeOf(cursor);
+                if let Some(path) = focused.parser.path { SemanticIndex::ReceivePath(path); }
+                if !SemanticIndex::Finished() { listener.Miss(hir_lowerer.scope_manager.current); }
+            }
+        }
+
+        Logger::Clear();
+        Sources().Release(sources, Sources().Count());
+    }
+
+    pub fn Analyze(&mut this, root: &mut Root, interrupt: &u32) -> bool {
+        let loader = this.Load(&root.path);
+        let sources = Sources().Count();
+        let recorder = SemanticIndex();
+        let mut index: Option<Unique<Index>> = None;
+        let (mut complete, mut sound) = (false, false);
+
+        if !Logger::HasError() && AtomicLoad32(interrupt) == 0 {
+            let mut hir_lowerer = this.Lowerer(&*loader, interrupt);
+            let module = hir_lowerer.Lower(&loader.modules);
+            (complete, sound) = (true, !Logger::HasError());
+
+            if !Logger::HasError() && AtomicLoad32(interrupt) == 0 {
+                let mut mir_lowerer = MIRLowerer(TargetInfo::FromTriple(&this.triple));
+                mir_lowerer.interrupt = Some(interrupt);
+                mir_lowerer.Lower(module);
+            }
+
+            if AtomicLoad32(interrupt) == 0 {
+                if sound { hir_lowerer.RecordUnused(); }
+                index = Some(Unique<Index>(recorder.Finish(sources)));
+            }
+        }
+
+        let finished = AtomicLoad32(interrupt) == 0;
+
+        if finished {
+            this.Collect(root, &*loader, complete, sources);
+            (root.index, root.sound) = (index, sound);
+        }
+
+        Sources().Release(sources, Sources().Count());
+        finished
+    }
+
+    fn Collect(&this, root: &mut Root, loader: &Loader, complete: bool, sources: u32) {
+        let mut files = Map<String, Coverage>();
+
+        for module in loader.modules {
+            for id in module.files {
+                let file = Sources().File(id).Unwrap();
+                let key = FileKey(&file.path);
+                if !files.Contains(&key) { files[key] = Coverage(&file.path, file.serial, id, module.library); }
+            }
+        }
+
+        if !files.Contains(&root.key) { files[root.key.Copy()] = Coverage(&root.path, 0, u32::MAX, false); }
+        let mut findings = Findings(files, sources, &root.key);
+        findings.Place(&Logger::Get().logs);
+
+        if !complete && findings.files.Iter().All(|entry| root.files.Contains(&entry.0)) {
+            for (key, old) in root.files {
+                let Some(file) = findings.files.Get(key) else { continue; };
+                if file.serial == old.serial && file.diagnostics.Empty() { file.diagnostics.Swap(&mut old.diagnostics); }
+            }
+        }
+
+        root.fragments.Clear();
+        root.dependencies = loader.dependencies.Copy();
+
+        for key in root.dependencies {
+            if !loader.IsModule(key) { root.fragments.Insert(key.Copy()); }
+        }
+
+        root.size = findings.files.Length();
+        root.files.Swap(&mut findings.files);
+        (root.dirty, root.covered, root.clean) = (false, false, !Logger::HasError());
+    }
+}
+
+class Findings {
+    pub files: Map<String, Coverage>,
+    sources: u32,
+    root: String,
+    keys = Map<u32, String>();
+
+    Findings(&mut this, files: Map<String, Coverage>, sources: u32, root: &String) {
+        (this.files, this.sources, this.root) = (files, sources, root.Copy());
+    }
+
+    pub fn Place(&mut this, logs: &Vector<Log>) {
+        let mut notes = Findings::NotesAfter(logs, 0);
+
+        for i in 0..logs.Length() {
+            if logs[i].severity == LogSeverity::Info { continue; }
+            if notes.0 <= i { notes = Findings::NotesAfter(logs, i + 1); }
+            this.PlaceLog(logs, i, if notes.0 == i + 1 { notes } else { (i, i) }, notes);
+        }
+    }
+
+    fn NotesAfter(logs: &Vector<Log>, mut start: usize) -> (usize, usize) {
+        while start < logs.Length() && logs[start].severity != LogSeverity::Info { start += 1; }
+        let mut end = start;
+        while end < logs.Length() && logs[end].severity == LogSeverity::Info { end += 1; }
+        (start, end)
+    }
+
+    fn FileOf(&mut this, log: &Log) -> Option<&mut Coverage> {
+        let id = log.span?.file;
+
+        if !this.keys.Contains(&id) {
+            let file = Sources().File(id)?;
+            let key = FileKey(&file.path);
+            if id < this.sources && !this.files.Contains(&key) { this.files[key.Copy()] = Coverage(&file.path, file.serial, id, false); }
+            this.keys[id] = key;
+        }
+
+        this.files.Get(&this.keys[&id])
+    }
+
+    fn ShownFile(&mut this, log: &Log) -> Option<&mut Coverage> {
+        let file = this.FileOf(log)?;
+        if file.library { None } else { Some(file) }
+    }
+
+    fn NoteOf(&mut this, log: &Log) -> Option<Note> {
+        let path = this.FileOf(log)?.path.Copy();
+        Some(Note(&path, Range::Of(log.span?), &log.message))
+    }
+
+    fn PlaceLog(&mut this, logs: &Vector<Log>, index: usize, own: (usize, usize), shared: (usize, usize)) {
+        let &log = logs[index];
+        let mut notes = Vector<Note>();
+
+        for i in own.0..own.1 {
+            if let Some(note) = this.NoteOf(&logs[i]) { notes.PushBack(note); }
+        }
+
+        if let Some(file) = this.ShownFile(&log) {
+            file.diagnostics.PushBack(Diagnostic(Range::Of(log.span.Unwrap()), log.severity, &log.message, notes));
+            return;
+        }
+
+        if log.severity == LogSeverity::Warning { return; }
+        if let Some(note) = this.NoteOf(&log) { notes.PushBack(note); }
+
+        for i in shared.0..shared.1 {
+            let Some(file) = this.ShownFile(&logs[i]) else { continue; };
+            file.diagnostics.PushBack(Diagnostic(Range::Of(logs[i].span.Unwrap()), log.severity, &log.message, notes));
+            return;
+        }
+
+        let message = if log.span.IsSome() { log.place + ": " + log.message } else { log.message.Copy() };
+        this.files[&this.root].diagnostics.PushBack(Diagnostic(Range { line: 0, start: 0, end: 1 }, log.severity, &message, notes));
+    }
+}
+
+fn IsInside(key: &String, folder: &String) -> bool {
+    if folder.Empty() || key.Length() <= folder.Length() || !key.StartsWith(folder) { return false; }
+    let (last, next) = (folder[folder.Length() - 1], key[folder.Length()]);
+    last == b'/' || last == b'\\' || next == b'/' || next == b'\\'
+}
+
+fn IsSkippedFolder(name: &String) -> bool {
+    name.StartsWith('.') || name == "node_modules" || name == "bin" || name == "build"
+}
+
+fn HoldsModules(folder: Path, depth: u32) -> bool {
+    let files = ModulesIn(&folder);
+    if files.Iter().Any(|file| !file.path.Empty()) { return true; }
+    depth > 0 && files.Iter().Any(|file| HoldsModules(folder.Join(&file.name), depth - 1))
+}
+
+pub fn FileKey(path: &String) -> String {
+    PathKey(AbsolutePath(path).UnwrapOr(Path(path)))
+}
+
+fn HostTriple() -> String {
+#[if WINDOWS]
+    let system = "pc-windows-msvc";
+#[elif DARWIN]
+    let system = "apple-darwin";
+#[elif TRIGLAV]
+    let system = "unknown-triglav";
+#[else]
+    let system = "unknown-linux-gnu";
+#[endif]
+#[if AMD64]
+    "x86_64-" + system
+#[elif ARM64]
+    "aarch64-" + system
+#[else]
+    "svarog-" + system
+#[endif]
+}

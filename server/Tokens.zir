@@ -1,0 +1,216 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::map::Map;
+use std::set::Set;
+use server::Protocol::Object;
+use server::Syntax::{Definition, IsLibraryName, IsNameByte, Walker};
+use server::View::View;
+use src::AST::*;
+use src::Index::{IsSameSpan, Reference, SemanticKind};
+use src::Source::{SourceFile, SourceSpan, Sources};
+
+pub const TOKEN_NAMESPACE: u32 = 0;
+pub const TOKEN_TYPE: u32 = 1;
+pub const TOKEN_CLASS: u32 = 2;
+pub const TOKEN_STRUCTURE: u32 = 3;
+pub const TOKEN_ENUMERATION: u32 = 4;
+pub const TOKEN_PROTOCOL: u32 = 5;
+pub const TOKEN_TYPE_PARAMETER: u32 = 6;
+pub const TOKEN_PARAMETER: u32 = 7;
+pub const TOKEN_VARIABLE: u32 = 8;
+pub const TOKEN_PROPERTY: u32 = 9;
+pub const TOKEN_MEMBER: u32 = 10;
+pub const TOKEN_FUNCTION: u32 = 11;
+pub const TOKEN_METHOD: u32 = 12;
+pub const TOKEN_BUILTIN_TYPE: u32 = 13;
+
+pub const MODIFIER_DECLARATION: u32 = 1 << 0;
+pub const MODIFIER_READONLY: u32 = 1 << 1;
+pub const MODIFIER_STATIC: u32 = 1 << 2;
+pub const MODIFIER_DEPRECATED: u32 = 1 << 3;
+pub const MODIFIER_LIBRARY: u32 = 1 << 4;
+pub const MODIFIER_MUTABLE: u32 = 1 << 5;
+pub const MODIFIER_UNSAFE: u32 = 1 << 6;
+
+class MutableBindings: Walker {
+    pub starts = Set<u32>();
+
+    MutableBindings(&mut this): Walker() {}
+
+    pub override fn Enter(&mut this, node: &ASTNode) -> bool {
+        if node.kind == ASTNodeKind::Pattern && (node as &ASTPattern).kind == ASTPatternKind::Identifier {
+            let pattern = node as &ASTIdentifierPattern;
+            if pattern.mutable && !pattern.reference { this.starts.Insert(pattern.span.end - pattern.name.Length() as u32); }
+        }
+
+        if node.kind == ASTNodeKind::Declaration && (node as &ASTDeclaration).kind == ASTDeclarationKind::Parameter {
+            let parameter = node as &ASTParameterDeclaration;
+            if parameter.mutable { this.starts.Insert(parameter.name_span.start); }
+        }
+
+        node.kind != ASTNodeKind::Type && node.kind != ASTNodeKind::Path
+    }
+}
+
+struct Token {
+    pub _type: u32,
+    pub modifiers: u32
+}
+
+class TokenBuilder {
+    view: &View,
+    mutable = MutableBindings(),
+    libraries = Map<u32, bool>();
+
+    TokenBuilder(&mut this, view: &View) {
+        this.view = view;
+        if let Some(unit) = view.Syntax() { this.mutable.Unit(unit, view.file); }
+    }
+
+    fn IsLibrary(&mut this, file: u32) -> bool {
+        if let Some(known) = this.libraries.Get(&file) { return *known; }
+        let mut library = false;
+        if let Some(source) = Sources().File(file) { library = IsLibraryName(&this.view.project.ModuleName(&source.path)); }
+        this.libraries[file] = library;
+        library
+    }
+
+    pub fn Describe(&mut this, reference: &Reference) -> Token {
+        let mut target = reference.target;
+        if target.end == 0 && reference.kind == SemanticKind::Type && reference._type != 0 { target = this.view.index.types[reference._type as usize].target; }
+        let definition = this.view.project.DefinitionAt(target);
+        let mut token = this.Classify(reference, &definition);
+
+        if target.end != 0 {
+            if IsSameSpan(reference.span, target) { token.modifiers |= MODIFIER_DECLARATION; }
+            if reference.kind != SemanticKind::Local && reference.kind != SemanticKind::Parameter && reference.kind != SemanticKind::TypeParameter && this.IsLibrary(target.file) { token.modifiers |= MODIFIER_LIBRARY; }
+        } else if reference.kind == SemanticKind::Builtin {
+            token.modifiers |= MODIFIER_LIBRARY;
+        }
+
+        if let Some(definition) = definition {
+            if definition.parameter.IsNone() && definition.field.IsNone() && definition.declaration.deprecated.IsSome() { token.modifiers |= MODIFIER_DEPRECATED; }
+        }
+
+        token
+    }
+
+    fn Classify(&this, reference: &Reference, definition: &Option<Definition>) -> Token {
+        match reference.kind {
+            SemanticKind::Module => Token { _type: TOKEN_NAMESPACE, modifiers: 0 },
+            SemanticKind::TypeParameter => Token { _type: TOKEN_TYPE_PARAMETER, modifiers: 0 },
+            SemanticKind::Primitive => Token { _type: TOKEN_BUILTIN_TYPE, modifiers: 0 },
+            SemanticKind::Protocol => Token { _type: TOKEN_PROTOCOL, modifiers: 0 },
+            SemanticKind::Builtin => Token { _type: TOKEN_FUNCTION, modifiers: 0 },
+            SemanticKind::Field => Token { _type: TOKEN_PROPERTY, modifiers: 0 },
+            SemanticKind::Member => Token { _type: TOKEN_MEMBER, modifiers: 0 },
+            SemanticKind::Local => Token { _type: TOKEN_VARIABLE, modifiers: this.Mutability(reference) },
+            SemanticKind::Parameter => Token { _type: TOKEN_PARAMETER, modifiers: this.Mutability(reference) },
+            SemanticKind::Type => TypeToken(definition),
+            SemanticKind::Constant => ConstantToken(definition),
+            SemanticKind::Function => FunctionToken(definition)
+        }
+    }
+
+    fn Mutability(&this, reference: &Reference) -> u32 {
+        if reference.target.file == this.view.file && this.mutable.starts.Contains(&reference.target.start) { MODIFIER_MUTABLE } else { 0 }
+    }
+}
+
+fn TypeToken(definition: &Option<Definition>) -> Token {
+    let Some(definition) = definition else { return Token { _type: TOKEN_TYPE, modifiers: 0 }; };
+
+    let _type = match definition.declaration.kind {
+        ASTDeclarationKind::Class => TOKEN_CLASS,
+        ASTDeclarationKind::Structure => TOKEN_STRUCTURE,
+        ASTDeclarationKind::Enumeration | ASTDeclarationKind::Variant => TOKEN_ENUMERATION,
+        ASTDeclarationKind::Protocol => TOKEN_PROTOCOL,
+        _ => TOKEN_TYPE
+    };
+
+    Token { _type: if definition.parameter.IsSome() { TOKEN_TYPE_PARAMETER } else { _type }, modifiers: 0 }
+}
+
+fn ConstantToken(definition: &Option<Definition>) -> Token {
+    let Some(definition) = definition else { return Token { _type: TOKEN_VARIABLE, modifiers: MODIFIER_READONLY }; };
+    if definition.declaration.kind != ASTDeclarationKind::Static { return Token { _type: TOKEN_VARIABLE, modifiers: MODIFIER_READONLY }; }
+    let mutable = (definition.declaration as &ASTStaticDeclaration).mutable;
+    Token { _type: TOKEN_VARIABLE, modifiers: MODIFIER_STATIC | (if mutable { MODIFIER_MUTABLE } else { MODIFIER_READONLY }) }
+}
+
+fn FunctionToken(definition: &Option<Definition>) -> Token {
+    let Some(definition) = definition else { return Token { _type: TOKEN_FUNCTION, modifiers: 0 }; };
+    if definition.declaration.kind != ASTDeclarationKind::Function { return TypeToken(&Some(*definition)); }
+    let function = definition.declaration as &ASTFunctionDeclaration;
+    let mut modifiers: u32 = if function._unsafe { MODIFIER_UNSAFE } else { 0 };
+    let Some(owner) = definition.owner else { return Token { _type: TOKEN_FUNCTION, modifiers: modifiers }; };
+    if owner.kind == ASTDeclarationKind::Extern { return Token { _type: TOKEN_FUNCTION, modifiers: modifiers }; }
+    if function.instance_kind == ASTInstanceKind::None { modifiers |= MODIFIER_STATIC; }
+    Token { _type: TOKEN_METHOD, modifiers: modifiers }
+}
+
+fn IsWord(file: &SourceFile, span: SourceSpan) -> bool {
+    if span.end as usize > file.text.Length() { return false; }
+    let length = span.end - span.start;
+    let first = file.text[span.start as usize];
+    if first.IsAsciiDigit() || (length == 1 && first == b'_') { return false; }
+    for i in span.start..span.end { if !IsNameByte(file.text[i as usize]) { return false; } }
+    let word = if length == 4 { file.Cut(span.start as usize, 4) } else { return true; };
+    word != "this"
+}
+
+fn Preference(kind: SemanticKind) -> u32 {
+    match kind {
+        SemanticKind::Type | SemanticKind::Protocol | SemanticKind::TypeParameter => 0,
+        SemanticKind::Function => 1,
+        SemanticKind::Module => 3,
+        _ => 2
+    }
+}
+
+pub fn SemanticTokens(view: &View) -> Json {
+    let mut data = Vector<Json>();
+    let Some(references) = view.index.files.Get(&view.file) else { return Object("data", Json::Array(data)); };
+    let file = view.Source();
+    let mut builder = TokenBuilder(view);
+    let (mut line, mut column, mut end) = (0usize, 0usize, 0u32);
+    let mut i: usize = 0;
+
+    while i < references.Length() {
+        let mut reference = references[i];
+        i += 1;
+
+        while i < references.Length() && IsSameSpan(references[i].span, reference.span) {
+            if Preference(references[i].kind) < Preference(reference.kind) { reference = references[i]; }
+            i += 1;
+        }
+
+        if reference.span.start < end || !IsWord(file, reference.span) { continue; }
+        let token = builder.Describe(&reference);
+        let (token_line, start) = (file.Line(reference.span.start), file.Units(reference.span.start) as usize);
+        let length = file.Units(reference.span.end) as usize - start;
+        data.PushBack(Json::Number((token_line - line) as f64));
+        data.PushBack(Json::Number((if token_line == line { start - column } else { start }) as f64));
+        data.PushBack(Json::Number(length as f64));
+        data.PushBack(Json::Number(token._type as f64));
+        data.PushBack(Json::Number(token.modifiers as f64));
+        (line, column, end) = (token_line, start, reference.span.end);
+    }
+
+    Object("data", Json::Array(data))
+}
