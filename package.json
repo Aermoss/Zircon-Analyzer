@@ -3,7 +3,7 @@
     "displayName": "Zircon Analyzer",
     "description": "Zircon language support for Visual Studio Code.",
     "publisher": "bithynia",
-    "version": "0.8.0",
+    "version": "0.8.1",
     "license": "Apache-2.0",
     "engines": {
         "vscode": "^1.103.0"
@@ -25,6 +25,11 @@
         "vscode:prepublish": "npm run compile && npm run build-server"
     },
     "contributes": {
+        "configurationDefaults": {
+            "[zircon]": {
+                "editor.semanticHighlighting.enabled": true
+            }
+        },
         "configuration": {
             "title": "Zircon",
             "properties": {

@@ -67,6 +67,11 @@ exports.run = async () => {
         assert.deepEqual(vscode.languages.getDiagnostics(document.uri), []);
     });
 
+    await check("the colors of the server are used with every theme", async () => {
+        const { enabled } = vscode.workspace.getConfiguration("editor", document).get("semanticHighlighting");
+        assert.equal(enabled, true);
+    });
+
     await check("a definition is found in another file", async () => {
         const [definition] = await execute("vscode.executeDefinitionProvider", document.uri, positionOf(document, "Twice(add", 1));
         assert.equal(path.basename((definition.uri || definition.targetUri).fsPath), "Help.zir");

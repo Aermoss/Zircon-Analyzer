@@ -14,6 +14,7 @@ let folder;
 let main;
 let source;
 let client;
+let legend;
 
 function linked() {
     if (process.platform === "win32") return [folder, "lib", ".."].join(path.sep);
@@ -40,6 +41,18 @@ function positionOf(text, searched, offset = 0) {
     return { line: lines.length - 1, character: lines[lines.length - 1].length };
 }
 
+async function tokenAt(file, searched) {
+    const { line, character } = positionOf(fs.readFileSync(file, "utf8"), searched);
+    const { data } = await client.request("textDocument/semanticTokens/full", { textDocument: { uri: uriOf(file) } });
+    let [row, column] = [0, 0];
+
+    for (let i = 0; i < data.length; i += 5) {
+        column = data[i] ? data[i + 1] : column + data[i + 1];
+        row += data[i];
+        if (row === line && column === character) return legend.tokenTypes[data[i + 3]];
+    }
+}
+
 function at(searched, offset, text = source) {
     return { textDocument: { uri: uriOf(main) }, position: positionOf(text, searched, offset) };
 }
@@ -55,6 +68,7 @@ before(async () => {
     source = fs.readFileSync(main, "utf8").replace(/\r\n/g, "\n");
     let result;
     [client, result] = await start([{ folder, arguments: [] }]);
+    legend = result.capabilities.semanticTokensProvider.legend;
     assert.ok(result.capabilities.renameProvider);
     assert.deepEqual(await client.open(main, source), []);
 });
@@ -115,6 +129,15 @@ test("inlay hints and semantic tokens are sent", async () => {
     assert.match(hints, /: i32/);
     const tokens = await client.request("textDocument/semanticTokens/full", { textDocument });
     assert.ok(tokens.data.length > 0 && tokens.data.length % 5 === 0);
+});
+
+test("constructors have the color of their class", async () => {
+    const shapes = path.join(folder, "lib", "Shapes.zir");
+    assert.deepEqual(await client.open(shapes, fs.readFileSync(shapes, "utf8")), []);
+    assert.equal(await tokenAt(main, "Square(4)"), "class");
+    assert.equal(await tokenAt(main, "Vector<String>"), "class");
+    assert.equal(await tokenAt(main, "Twice(add"), "function");
+    assert.equal(await tokenAt(shapes, "Square(&mut this"), "class");
 });
 
 test("files changed on disk are read again", async () => {

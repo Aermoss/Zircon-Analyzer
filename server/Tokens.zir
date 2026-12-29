@@ -159,6 +159,7 @@ fn FunctionToken(definition: &Option<Definition>) -> Token {
     let function = definition.declaration as &ASTFunctionDeclaration;
     let mut modifiers: u32 = if function._unsafe { MODIFIER_UNSAFE } else { 0 };
     let Some(owner) = definition.owner else { return Token { _type: TOKEN_FUNCTION, modifiers: modifiers }; };
+    if function.constructor { return TypeToken(&Some(Definition { declaration: owner, owner: None, field: None, parameter: None })); }
     if owner.kind == ASTDeclarationKind::Extern { return Token { _type: TOKEN_FUNCTION, modifiers: modifiers }; }
     if function.instance_kind == ASTInstanceKind::None { modifiers |= MODIFIER_STATIC; }
     Token { _type: TOKEN_METHOD, modifiers: modifiers }
