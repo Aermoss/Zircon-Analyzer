@@ -123,7 +123,7 @@ class TokenBuilder {
             SemanticKind::Parameter => Token { _type: TOKEN_PARAMETER, modifiers: this.Mutability(reference) },
             SemanticKind::Type => TypeToken(definition),
             SemanticKind::Constant => ConstantToken(definition),
-            SemanticKind::Function => FunctionToken(definition)
+            SemanticKind::Function => FunctionToken(definition, IsSameSpan(reference.span, reference.target))
         }
     }
 
@@ -153,13 +153,13 @@ fn ConstantToken(definition: &Option<Definition>) -> Token {
     Token { _type: TOKEN_VARIABLE, modifiers: MODIFIER_STATIC | (if mutable { MODIFIER_MUTABLE } else { MODIFIER_READONLY }) }
 }
 
-fn FunctionToken(definition: &Option<Definition>) -> Token {
+fn FunctionToken(definition: &Option<Definition>, declared: bool) -> Token {
     let Some(definition) = definition else { return Token { _type: TOKEN_FUNCTION, modifiers: 0 }; };
     if definition.declaration.kind != ASTDeclarationKind::Function { return TypeToken(&Some(*definition)); }
     let function = definition.declaration as &ASTFunctionDeclaration;
     let mut modifiers: u32 = if function._unsafe { MODIFIER_UNSAFE } else { 0 };
     let Some(owner) = definition.owner else { return Token { _type: TOKEN_FUNCTION, modifiers: modifiers }; };
-    if function.constructor { return TypeToken(&Some(Definition { declaration: owner, owner: None, field: None, parameter: None })); }
+    if function.constructor && !declared { return TypeToken(&Some(Definition { declaration: owner, owner: None, field: None, parameter: None })); }
     if owner.kind == ASTDeclarationKind::Extern { return Token { _type: TOKEN_FUNCTION, modifiers: modifiers }; }
     if function.instance_kind == ASTInstanceKind::None { modifiers |= MODIFIER_STATIC; }
     Token { _type: TOKEN_METHOD, modifiers: modifiers }

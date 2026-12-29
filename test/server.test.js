@@ -131,13 +131,13 @@ test("inlay hints and semantic tokens are sent", async () => {
     assert.ok(tokens.data.length > 0 && tokens.data.length % 5 === 0);
 });
 
-test("constructors have the color of their class", async () => {
+test("constructors have the color of their class only where they are called", async () => {
     const shapes = path.join(folder, "lib", "Shapes.zir");
     assert.deepEqual(await client.open(shapes, fs.readFileSync(shapes, "utf8")), []);
     assert.equal(await tokenAt(main, "Square(4)"), "class");
     assert.equal(await tokenAt(main, "Vector<String>"), "class");
     assert.equal(await tokenAt(main, "Twice(add"), "function");
-    assert.equal(await tokenAt(shapes, "Square(&mut this"), "class");
+    assert.equal(await tokenAt(shapes, "Square(&mut this"), "method");
 });
 
 test("files changed on disk are read again", async () => {
