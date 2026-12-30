@@ -124,6 +124,28 @@ exports.run = async () => {
         assert.match(values.get("=>"), /keyword\.operator\.arrow/);
     });
 
+    await check("Svarog assembly has its colors in files and asm blocks", async () => {
+        const words = await colors("Boot.s");
+        assert.match(words.get(".global"), /storage\.type\.directive/);
+        assert.match(words.get("Boot"), /entity\.name\.function/);
+        assert.match(words.get("; first code"), /comment\.line/);
+        assert.match(words.get("li"), /keyword\.other\.mnemonic/);
+        assert.match(words.get("amoadd.w.aq"), /keyword\.other\.mnemonic/);
+        assert.match(words.get("t0"), /variable\.language\.register/);
+        assert.match(words.get("vector"), /constant\.language/);
+        assert.match(words.get("0x2A"), /constant\.numeric/);
+        assert.match(words.get("hi"), /support\.function/);
+        assert.match(words.get('"ready'), /string\.quoted/);
+        assert.ok([...words].some(([text, scopes]) => text.includes("adii") && scopes.trim() === "source.svarog"));
+        const block = await colors("Assembly.zir");
+        assert.match(block.get("again"), /entity\.name\.function/);
+        assert.match(block.get("amoswap.w"), /keyword\.other\.mnemonic/);
+        assert.match(block.get("tlbflush"), /constant\.language/);
+        assert.match(block.get("%esi"), /variable\.language\.register/);
+        assert.match(block.get("memory"), /source\.zircon/);
+        assert.match(block.get("result"), /variable\.other/);
+    });
+
     await check("format strings and visibility work in the editor", async () => {
         const format = await open("Format.zir");
         assert.match(await hoverAt(format, "balance:"), /pub\(get\) balance: i32/);

@@ -22,7 +22,7 @@ async function main() {
     const report = path.join(folder, "report.txt");
     fs.cpSync(path.join(ROOT, "test", "project"), workspace, { recursive: true });
     fs.mkdirSync(path.join(workspace, ".vscode"));
-    fs.writeFileSync(path.join(workspace, ".vscode", "settings.json"), JSON.stringify({ "zircon.includePath": path.join(ZIRCON, "include") }));
+    fs.writeFileSync(path.join(workspace, ".vscode", "settings.json"), JSON.stringify({ "zircon.includePath": path.join(ZIRCON, "include"), "files.associations": { "*.s": "svarog" } }));
 
     const { ELECTRON_RUN_AS_NODE, ...environment } = process.env;
     const result = spawnSync(editor, [

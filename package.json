@@ -3,7 +3,7 @@
     "displayName": "Zircon Analyzer",
     "description": "Zircon language support for Visual Studio Code.",
     "publisher": "bithynia",
-    "version": "0.9.1",
+    "version": "0.10.0",
     "license": "Apache-2.0",
     "engines": {
         "vscode": "^1.103.0"
@@ -114,6 +114,13 @@
                     ".zir"
                 ],
                 "configuration": "./language-configuration.json"
+            },
+            {
+                "id": "svarog",
+                "aliases": [
+                    "Svarog Assembly"
+                ],
+                "configuration": "./svarog-configuration.json"
             }
         ],
         "grammars": [
@@ -121,6 +128,11 @@
                 "language": "zircon",
                 "scopeName": "source.zircon",
                 "path": "./syntaxes/zircon.tmLanguage.json"
+            },
+            {
+                "language": "svarog",
+                "scopeName": "source.svarog",
+                "path": "./syntaxes/svarog.tmLanguage.json"
             }
         ],
         "semanticTokenTypes": [

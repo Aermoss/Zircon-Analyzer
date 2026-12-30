@@ -1,0 +1,122 @@
+{
+    "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+    "name": "Svarog Assembly",
+    "scopeName": "source.svarog",
+    "patterns": [
+        { "include": "#comments" },
+        { "include": "#labels" },
+        { "include": "#directives" },
+        { "include": "#registerInstructions" },
+        { "include": "#instructions" },
+        { "include": "#unknown" }
+    ],
+    "repository": {
+        "comments": {
+            "patterns": [
+                { "name": "comment.line.semicolon.svarog", "match": ";.*$" }
+            ]
+        },
+        "labels": {
+            "patterns": [
+                {
+                    "match": "((?:[A-Za-z_.]|[^\\x00-\\x7F])(?:[A-Za-z0-9_.]|[^\\x00-\\x7F])*)[ \\t]*(:)",
+                    "captures": {
+                        "1": { "name": "entity.name.function.svarog" },
+                        "2": { "name": "punctuation.separator.label.svarog" }
+                    }
+                }
+            ]
+        },
+        "directives": {
+            "patterns": [
+                {
+                    "begin": "\\.(text|data|byte|half|word|string|align|space|global|extern)(?![A-Za-z0-9_.]|[^\\x00-\\x7F])",
+                    "beginCaptures": {
+                        "0": { "name": "storage.type.directive.svarog" }
+                    },
+                    "end": "(?=;)|$",
+                    "patterns": [{ "include": "#operands" }]
+                }
+            ]
+        },
+        "registerInstructions": {
+            "patterns": [
+                {
+                    "begin": "\\b(csrrwi|csrrsi|csrrci|csrrw|csrrs|csrrc|csrwi|csrsi|csrci|csrr|csrw|csrs|csrc)(?![A-Za-z0-9_.]|[^\\x00-\\x7F])",
+                    "beginCaptures": {
+                        "0": { "name": "keyword.other.mnemonic.svarog" }
+                    },
+                    "end": "(?=[;}])|$",
+                    "patterns": [
+                        { "name": "constant.language.svarog", "match": "(?<![A-Za-z0-9_.])(status|ienable|ipending|epc|cause|vector|scratch|badaddr|ptbase|asid|tlbflush|cycle|instret|time|coreid)(?![A-Za-z0-9_.])" },
+                        { "include": "#operands" }
+                    ]
+                }
+            ]
+        },
+        "instructions": {
+            "patterns": [
+                {
+                    "begin": "\\b((lr|sc|amoswap|amoadd|amoxor|amoand|amoor|amominu|amomaxu|amomin|amomax)\\.w(\\.(aqrl|aq|rl))?|fence(\\.i)?|li|la|mv|not|neg|seqz|snez|sltz|sgtz|beqz|bnez|blez|bgez|bltz|bgtz|bgtu|bgt|bleu|ble|nop|lbu|lb|lhu|lh|lw|lui|auipc|sb|sh|sw|blr|bl|br|beq|bne|bltu|blt|bgeu|bge|b|sltiu|sltu|slti|slt|addi|add|subi|sub|mulhsu|mulhu|mulh|mul|divu|div|remu|rem|andi|and|ori|or|xori|xor|slli|sll|srli|srl|srai|sra|rdcycle|rdtime|rdinstret|ecall|ebreak|eret|wfi|hlt)(?![A-Za-z0-9_.]|[^\\x00-\\x7F])",
+                    "beginCaptures": {
+                        "0": { "name": "keyword.other.mnemonic.svarog" }
+                    },
+                    "end": "(?=;)|$",
+                    "patterns": [{ "include": "#operands" }]
+                }
+            ]
+        },
+        "unknown": {
+            "patterns": [
+                {
+                    "begin": "(?:[A-Za-z_.]|[^\\x00-\\x7F])(?:[A-Za-z0-9_.]|[^\\x00-\\x7F])*",
+                    "end": "(?=;)|$",
+                    "patterns": [{ "include": "#operands" }]
+                }
+            ]
+        },
+        "operands": {
+            "patterns": [
+                { "include": "#registers" },
+                { "include": "#numbers" },
+                { "include": "#strings" },
+                { "include": "#symbols" },
+                { "name": "variable.language.address.svarog", "match": "\\$" },
+                { "include": "#operators" }
+            ]
+        },
+        "operators": {
+            "patterns": [
+                { "name": "keyword.operator.svarog", "match": "<<|>>|[-+*/%&|^!]" },
+                { "name": "punctuation.separator.svarog", "match": "," }
+            ]
+        },
+        "registers": {
+            "patterns": [
+                { "name": "variable.language.register.svarog", "match": "(?<![A-Za-z0-9_.]|[^\\x00-\\x7F])(zero|ra|sp|gp|tp|fp|x(3[01]|[12][0-9]|[0-9])|s(1[01]|[0-9])|t[0-6]|a[0-7])(?![A-Za-z0-9_.]|[^\\x00-\\x7F])" }
+            ]
+        },
+        "symbols": {
+            "patterns": [
+                { "name": "support.function.relocation.svarog", "match": "(?<![A-Za-z0-9_.])(hi|lo)(?=[ \\t]*\\()" },
+                { "name": "entity.name.function.svarog", "match": "(?:[A-Za-z_.]|[^\\x00-\\x7F])(?:[A-Za-z0-9_.]|[^\\x00-\\x7F])*" }
+            ]
+        },
+        "numbers": {
+            "patterns": [
+                { "name": "constant.numeric.svarog", "match": "(?<![A-Za-z0-9_.])(0[xX][0-9A-Fa-f]+|0[bB][01]+|0[oO][0-7]+|[0-9]+)(?![A-Za-z0-9_.])" }
+            ]
+        },
+        "strings": {
+            "patterns": [
+                { "name": "string.quoted.double.svarog", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#escapes" }] },
+                { "name": "string.quoted.single.svarog", "begin": "'", "end": "'|$", "patterns": [{ "include": "#escapes" }] }
+            ]
+        },
+        "escapes": {
+            "patterns": [
+                { "name": "constant.character.escape.svarog", "match": "\\\\(x[0-9A-Fa-f]{1,2}|[0-7]{1,3}|['\"?\\\\abfnrtv])" }
+            ]
+        }
+    }
+}

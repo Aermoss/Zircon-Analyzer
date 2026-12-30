@@ -1,0 +1,15 @@
+pub fn Exchange(target: &mut u32, value: u32) -> u32 {
+    let result: u32;
+
+    unsafe {
+        volatile asm : a0(target), a1(value) -> {
+        again:
+            amoswap.w a2, a1, (a0)
+            csrwi tlbflush, 1
+            bnez a2, again ; retry
+            lock xchgl %esi, (%rdi)
+        } -> a2(result) : memory;
+    }
+
+    result
+}
