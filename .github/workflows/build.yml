@@ -15,6 +15,10 @@ env:
   VSCE: "@vscode/vsce@4.1.1"
   ZIRCON_REF: ${{ inputs.zircon-ref || 'main' }}
 
+concurrency:
+  group: build-${{ github.sha }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   server:
     runs-on: windows-latest
