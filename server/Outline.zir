@@ -54,7 +54,7 @@ pub class SymbolNode {
 
     SymbolNode(&mut this, declaration: &ASTDeclaration, owner: Option<&ASTDeclaration>) {
         (this.name, this.kind, this.deprecated) = (NameOf(declaration), KindOf(declaration, owner), declaration.deprecated.IsSome());
-        (this.container, this.exported) = (this.name.Copy(), declaration.exported);
+        (this.container, this.exported) = (this.name.Copy(), declaration.visibility != ASTVisibility::Private);
         (this.selection, this.range) = (declaration.name_span, declaration.extent);
         if this.range.end < this.selection.end { this.range.end = this.selection.end; }
         if this.range.start > this.selection.start { this.range.start = this.selection.start; }
@@ -62,7 +62,7 @@ pub class SymbolNode {
 
         if declaration.kind == ASTDeclarationKind::Extend || declaration.kind == ASTDeclarationKind::Extern {
             this.group = true;
-            this.name = if declaration.kind == ASTDeclarationKind::Extend { ExtendName(declaration as &ASTExtendDeclaration) } else { "extern \"" + this.name + "\"" };
+            this.name = if declaration.kind == ASTDeclarationKind::Extend { ExtendName(declaration as &ASTExtendDeclaration) } else { f"extern \"{this.name}\"" };
             if declaration.kind == ASTDeclarationKind::Extern { this.container = String(); }
         }
 
@@ -132,7 +132,7 @@ fn DetailOf(declaration: &ASTDeclaration) -> String {
         ASTDeclarationKind::VariantMember => {
             let mut types = Vector<String>();
             for field in (declaration as &ASTVariantMember).fields { types.PushBack((if field.name.Empty() || field.span.end == 0 { String() } else { field.name + ": " }) + field._type.ToString()); }
-            if types.Empty() { String() } else { "(" + types.Join(", ") + ")" }
+            if types.Empty() { String() } else { f"({types.Join(", ")})" }
         },
         ASTDeclarationKind::EnumerationMember => if let Some(value) = (declaration as &ASTEnumerationMember).value { "= " + TextOf(value.span) } else { String() },
         _ => String()
@@ -151,7 +151,7 @@ fn FunctionDetail(function: &ASTFunctionDeclaration) -> String {
 
     for parameter in function.parameters {
         let name = if let Some(pattern) = parameter.pattern { TextOf(pattern.span) } else { parameter.name.Copy() };
-        parts.PushBack(if let Some(_type) = parameter._type { name + ": " + _type.ToString() } else { name });
+        parts.PushBack(if let Some(_type) = parameter._type { f"{name}: {_type}" } else { name });
     }
 
     if !function.pack_name.Empty() { parts.PushBack(function.pack_name + "..."); }

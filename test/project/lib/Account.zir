@@ -1,0 +1,17 @@
+pub struct Account {
+    pub(get) balance: i32,
+    pub(package) number: i32,
+    secret: i32;
+
+    pub fn New(number: i32) -> Account {
+        Account { balance: 0, number: number, secret: 7 }
+    }
+
+    pub fn Deposit(&mut this, amount: i32) {
+        this.balance += amount * this.secret;
+    }
+
+    fn Hidden(&this) -> i32 {
+        this.secret
+    }
+}

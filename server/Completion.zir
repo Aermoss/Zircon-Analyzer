@@ -158,12 +158,13 @@ class CompletionList {
         let mut known = Set<String>();
         for item in cache.items { known.Insert(item.label.Copy()); }
         let mut found = Vector<(u32, &Item)>();
+        let package = this.project.PackageOf(&this.file.path);
 
         for (key, items) in catalog.modules {
             if key == this.key { continue; }
 
             for item in items {
-                if !cache.Accepts(item.kind) { continue; }
+                if !cache.Accepts(item.kind) || (item.packaged && item.package != package) { continue; }
                 let score = Closeness(&item.label, &prefix);
                 if score > 0 && !known.Contains(&item.label) { found.PushBack((score, &**item)); }
             }
@@ -186,7 +187,7 @@ class CompletionList {
         changes.PushBack(change);
         Put(&mut result, "additionalTextEdits", Json::Array(changes));
         Put(&mut result, "sortText", Json::Text("0" + (RANK_IMPORT + 50 - score).ToString()));
-        Put(&mut result, "detail", Json::Text("use " + item.module + "::" + item.label));
+        Put(&mut result, "detail", Json::Text(f"use {item.module}::{item.label}"));
         this.items.PushBack(result);
     }
 
@@ -272,7 +273,14 @@ class CompletionSource {
             return true;
         }
 
-        if this.EndsBefore() {
+        if this.Before(1) == TokenType::LeftParen && this.Before(2) == TokenType::Public {
+            this.AddWords(cache, "package get");
+            return true;
+        }
+
+        if !this.IsUnmarked() && this.Before(1) == TokenType::RightParen && this.focused.unit.tokens[this.index - 2].Text() == "get" { return true; }
+
+        if this.EndsBefore() && this.IsUnmarked() {
             this.FillAfterOperand(cache);
             return true;
         }
@@ -385,7 +393,8 @@ class CompletionSource {
         }
 
         if let Some(unit) = this.project.OpenModule(&path, path.Length()) {
-            for item in ExportedItems(unit) { this.Offer(cache, item, &hidden); }
+            let inside = this.project.PackageOf(&Sources().File(unit.files[0]).Unwrap().path) == this.project.PackageOf(&this.path);
+            for item in ExportedItems(unit) { if inside || !item.packaged { this.Offer(cache, item, &hidden); } }
         } else if !path.Empty() {
             let owner = path.Back().Unwrap();
             let unit = if path.Length() == 1 { this.focused.Build(tokens[this.index].span); Some(&this.focused.unit) } else { this.project.OpenModule(&path, path.Length() - 1) };
@@ -407,6 +416,10 @@ class CompletionSource {
         let mut item = Unique<Item>(name, KIND_KEYWORD);
         (item.snippet, item.rank) = (snippet.ToString(), RANK_KEYWORD);
         cache.items.PushBack(item);
+    }
+
+    fn IsUnmarked(&this) -> bool {
+        this.Before(1) != TokenType::Public && !(this.Before(1) == TokenType::RightParen && this.Before(3) == TokenType::LeftParen && this.Before(4) == TokenType::Public)
     }
 
     fn AddWords(&this, cache: &mut CompletionCache, names: &str) {
@@ -437,7 +450,7 @@ class CompletionSource {
             this.AddKeyword(cache, "else if", "else if $1 {\n    $0\n}");
         }
 
-        if collector.At(Place::Field) && this.Before(1) != TokenType::Public { this.AddWords(cache, "pub"); }
+        if collector.At(Place::Field) && this.IsUnmarked() { this.AddWords(cache, "pub pub(package) pub(get)"); }
         if collector.At(Place::In) { this.AddWords(cache, "in"); }
 
         if collector.At(Place::Statement) {
@@ -454,6 +467,7 @@ class CompletionSource {
             this.AddKeyword(cache, "match", "match $1 {\n    $0\n}");
             this.AddKeyword(cache, "loop", "loop {\n    $0\n}");
             this.AddKeyword(cache, "unsafe", "unsafe {\n    $0\n}");
+            this.AddKeyword(cache, "const", "const { $0 }");
             this.AddWords(cache, "true false null undefined return break continue move");
             this.AddBuiltins(cache, TYPE_INTRINSICS, KIND_FUNCTION, RANK_BUILTIN + 5);
             this.AddBuiltins(cache, CALL_INTRINSICS, KIND_FUNCTION, RANK_BUILTIN + 5);
@@ -475,9 +489,10 @@ class CompletionSource {
     fn AddDeclarationWords(&this, cache: &mut CompletionCache, outer: bool) {
         this.AddKeyword(cache, "fn", "fn ${1:Name}($2) {\n    $0\n}");
         this.AddKeyword(cache, "const", "const ${1:NAME}: ${2:i32} = $0;");
+        this.AddKeyword(cache, "const fn", "const fn ${1:Name}($2) {\n    $0\n}");
         this.AddKeyword(cache, "type", "type ${1:Name} = $0;");
         this.AddWords(cache, "unsafe");
-        if this.Before(1) != TokenType::Public { this.AddWords(cache, "pub"); }
+        if this.IsUnmarked() { this.AddWords(cache, "pub pub(package)"); }
 
         if !outer {
             this.AddWords(cache, "virtual override");
@@ -490,7 +505,7 @@ class CompletionSource {
         this.AddKeyword(cache, "protocol", "protocol ${1:Name} {\n    $0\n}");
         this.AddKeyword(cache, "static", "static ${1:name}: ${2:i32} = $0;");
         this.AddKeyword(cache, "use", "use $0;");
-        if this.Before(1) == TokenType::Public { return; }
+        if !this.IsUnmarked() { return; }
         this.AddKeyword(cache, "extend", "extend ${1:Type} {\n    $0\n}");
         this.AddKeyword(cache, "extern", "extern \"C\" {\n    $0\n}");
     }

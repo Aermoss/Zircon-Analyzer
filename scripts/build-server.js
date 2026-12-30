@@ -31,7 +31,7 @@ function finish(prebuilt) {
     } else if (process.platform === "darwin") {
         run("cc", ["-arch", "arm64", `-mmacosx-version-min=${MACOS_VERSION}`, prebuilt, "-o", SERVER]);
     } else {
-        run("cc", ["-static", "-no-pie", prebuilt, "-o", SERVER, "-pthread"]);
+        run("cc", ["-static", "-no-pie", prebuilt, "-o", SERVER, "-pthread", "-lm"]);
     }
 }
 

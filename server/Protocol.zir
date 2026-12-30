@@ -64,7 +64,7 @@ pub fn IntegerField(message: &Json, path: &str) -> Option<i64> {
 pub fn Send(mut message: Json) {
     Put(&mut message, "jsonrpc", Text("2.0"));
     let text = message.ToString();
-    Write("Content-Length: " + text.Length().ToString() + "\r\n\r\n" + text);
+    Write(f"Content-Length: {text.Length()}\r\n\r\n{text}");
 }
 
 pub fn Notify(method: &str, parameters: Json) {

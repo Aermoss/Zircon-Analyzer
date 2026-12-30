@@ -201,7 +201,7 @@ pub class Collector: CursorListener {
     fn AddSyntaxConstructors(&mut this, name: &String, _class: &ASTClassDeclaration) {
         for constructor in _class.constructors {
             let mut item = SyntaxFunctionItem(constructor, name, true);
-            item.generics = if _class.types.Empty() { String() } else { "<" + _class.types.Join(", ") + ">" };
+            item.generics = if _class.types.Empty() { String() } else { f"<{_class.types.Join(", ")}>" };
             item.description = String();
             this.Add(item, None);
         }
@@ -251,10 +251,10 @@ pub class Collector: CursorListener {
 
     fn ExportedNames(&this, module: &Module, visited: &mut Set<*Module>, names: &mut Set<String>) {
         if !visited.Insert(module) { return; }
-        for name in module.exported { names.Insert(name.Copy()); }
+        for (name, _) in module.exported { names.Insert(name.Copy()); }
 
         for import in module.scope.Unwrap().imports {
-            if !import.public { continue; }
+            if !import.IsShared() { continue; }
             if !import.glob { names.Insert(import.alias.Copy()); } else if import.path.Empty() && import.module.IsSome() { this.ExportedNames(import.module.Unwrap(), visited, names); } else { this.MemberNames(import, names); }
         }
     }
@@ -271,10 +271,10 @@ pub class Collector: CursorListener {
 
     fn AddExported(&mut this, module: &mut Module, name: &String) {
         let manager = &HIRLowerer::Get().scope_manager;
-        let symbols = manager.Exported(module, name);
+        let symbols = manager.Exported(module, name, manager.ModuleOf(manager.ScopeOf(this.cursor)));
         this.AddSymbols(name, &symbols);
         if !symbols.Empty() { return; }
-        if let Some(member) = manager.ExportedMember(module, name) { this.AddSyntaxMembers(member.generic, Some(&member.member)); }
+        if let Some(member) = manager.ExportedMember(module, name, manager.ModuleOf(manager.ScopeOf(this.cursor))) { this.AddSyntaxMembers(member.generic, Some(&member.member)); }
     }
 
     fn AddExports(&mut this, module: &mut Module) {
@@ -424,7 +424,7 @@ pub class Collector: CursorListener {
     fn AddMemberOf(&mut this, owner: &String, name: &String, _type: &HIRType, covered: &Set<String>, mut item: Unique<Item>) {
         if covered.Contains(name) { return; }
         let bare = HIRLowerer::Get().scope_manager.NamesMember(name, this.cursor);
-        if !bare { item.label = owner + "::" + name; }
+        if !bare { item.label = f"{owner}::{name}"; }
 
         if bare {
             if let Some(index) = this.found.Lookup(name) {
@@ -469,6 +469,7 @@ pub class Collector: CursorListener {
             ASTPatternKind::Path => { covered.Insert((pattern as &ASTPathPattern).path.segments.Back().Unwrap().name.Copy()); },
             ASTPatternKind::Identifier => { covered.Insert((pattern as &ASTIdentifierPattern).name.Copy()); },
             ASTPatternKind::Literal => { covered.Insert((pattern as &ASTLiteralPattern).literal.ToString()); },
+            ASTPatternKind::Binding => { Collector::Cover((pattern as &ASTBindingPattern).pattern, covered); },
             ASTPatternKind::Or => { for inner in (pattern as &ASTOrPattern).patterns { Collector::Cover(inner, covered); } },
             ASTPatternKind::Variant => {
                 let variant = pattern as &ASTVariantPattern;
@@ -487,6 +488,7 @@ pub class Collector: CursorListener {
     fn TakesAll(pattern: &ASTPattern) -> bool {
         match pattern.kind {
             ASTPatternKind::Identifier | ASTPatternKind::Wildcard | ASTPatternKind::Rest => true,
+            ASTPatternKind::Binding => Collector::TakesAll((pattern as &ASTBindingPattern).pattern),
             ASTPatternKind::Field => Collector::TakesAll((pattern as &ASTFieldPattern).pattern),
             ASTPatternKind::Tuple => !(pattern as &ASTTuplePattern).patterns.Iter().Any(|inner| !Collector::TakesAll(inner)),
             _ => false
@@ -517,10 +519,11 @@ pub class Collector: CursorListener {
 
         let _type = receiver._type.Unwrap();
         if !_type.HasFields() { return; }
-        let private = HIRLowerer::Get().IsCurrentType(_type);
+        let lowerer = HIRLowerer::Get();
 
         for field in _type.Fields() {
-            if given.Contains(&field.name) || (!field.public && !private) { continue; }
+            let open = if receiver.structure.IsSome() { lowerer.CanRead(field) } else { lowerer.CanChange(field) };
+            if given.Contains(&field.name) || !open { continue; }
             this.rank = if field.initializer.IsSome() { RANK_LOCAL + 50 } else { RANK_LOCAL };
             this.AddField(&field.name, field._type.Name(), field.span);
         }
@@ -536,12 +539,11 @@ pub class Collector: CursorListener {
 
     fn AddHolder(&mut this, holder: &HIRType, mutable: bool) {
         let lowerer = HIRLowerer::Get();
-        let private = lowerer.IsCurrentType(holder);
         let closure = holder.IsStructure() && (holder as &HIRStructureType).declaration.closure.IsSome();
 
         if holder.HasFields() && !closure {
             for field in holder.Fields() {
-                if (!field.public && !private) || !this.Wants(&field.name) { continue; }
+                if !lowerer.CanRead(field) || !this.Wants(&field.name) { continue; }
                 if this.wanted.IsSome() {
                     this.AddCallableValue(&field.name, field._type);
                     continue;
@@ -557,7 +559,7 @@ pub class Collector: CursorListener {
 
         if holder.HasMethods() {
             for method in holder.Methods() {
-                if (!method.public && !private) || !IsName(&method.name) || !this.Wants(&method.name) || lowerer.unsatisfied.Contains(&(method as &HIRFunctionDeclaration)) { continue; }
+                if !lowerer.CanUse(method) || !IsName(&method.name) || !this.Wants(&method.name) || lowerer.unsatisfied.Contains(&(method as &HIRFunctionDeclaration)) { continue; }
                 this.AddMethod(FunctionItem(method, &method.name, true), mutable, Some(method._return));
             }
         }
@@ -568,7 +570,7 @@ pub class Collector: CursorListener {
             for generic in generics {
                 if generic._type.IsNone() || *generic._type.Unwrap() != holder || generic.declaration.kind != ASTDeclarationKind::Function { continue; }
                 let function = generic.declaration as &ASTFunctionDeclaration;
-                if function.constructor || (!function.public && !generic.inherited && !private) { continue; }
+                if function.constructor || (!generic.inherited && !lowerer.CanUse(function)) { continue; }
                 this.AddMethod(SyntaxFunctionItem(function, name, true), mutable, None);
             }
         }
@@ -728,10 +730,8 @@ pub class Collector: CursorListener {
 
         for name in lowerer.extension_registry.ScopeNames(_type) {
             for scope in lowerer.extension_registry.Scopes(_type, &name) {
-                let local = SameObject(manager.HomeOf(scope), manager.ScopeOf(this.cursor));
-
                 for symbol in scope.Get(&name) {
-                    if (!local && !manager.IsPublic(symbol)) || symbol.parameter || name == "This" { continue; }
+                    if !manager.IsVisible(symbol) || symbol.parameter || name == "This" { continue; }
                     this.rank = if symbol.IsFunction() && !this.IsStatic(symbol) { RANK_MEMBER + 80 } else { RANK_MEMBER };
                     this.AddSymbol(&name, symbol);
                 }

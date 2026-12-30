@@ -1,0 +1,20 @@
+use std::io::WriteLine;
+
+const fn Twice(value: usize) -> usize { value * 2 }
+
+pub struct Buffer<T, const SIZE: usize> { items: [T; SIZE];
+    pub fn Capacity(&this) -> usize { SIZE }
+}
+
+pub fn Describe(value: Option<usize>, limit: usize) -> usize {
+    if let Some(number) = value && number < limit { return number; }
+
+    match limit {
+        small @ 0..10 => small + const { Twice(4) },
+        _ => limit
+    }
+}
+
+pub fn Show(buffer: &Buffer<i32, { Twice(2) }>) {
+    WriteLine(buffer.Capacity().ToString());
+}

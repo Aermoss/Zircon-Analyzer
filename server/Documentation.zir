@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use server::Syntax::{Definition, IndentationAt, IsNameByte, NameOf};
+use server::Syntax::{BoundsOf, Definition, IndentationAt, IsConstantParameter, IsNameByte, NameOf};
 use server::View::TextOf;
 use src::AST::*;
 use src::Source::{SourceFile, Sources};
@@ -126,15 +126,15 @@ fn FunctionText(function: &ASTFunctionDeclaration, owner: Option<&ASTDeclaration
     let mut text = Dedented(file, function.span.start, end);
     while text.EndsWith(';') || text.EndsWith('{') || text.EndsWith(' ') { text = text.SubString(0, text.Length() - 1); }
     if owner.IsNone() || owner.Unwrap().kind != ASTDeclarationKind::Extern { return text; }
-    let linkage = "extern \"" + NameOf(owner.Unwrap()) + "\" ";
+    let linkage = f"extern \"{NameOf(owner.Unwrap())}\" ";
     let unsafe_text = if function._unsafe && !text.StartsWith("unsafe ") { "unsafe " } else { "" };
-    (if function.exported { "pub " } else { "" }) + unsafe_text + linkage + text
+    function.visibility.Prefix() + unsafe_text + linkage + text
 }
 
 pub fn HeaderText(declaration: &ASTDeclaration) -> String {
     let file = Sources().File(declaration.span.file).Unwrap();
     let text = Dedented(file, declaration.span.start, HeaderEnd(file, declaration.name_span.end, declaration.extent.end));
-    if declaration.exported && !text.StartsWith("pub ") { "pub " + text } else { text }
+    if text.StartsWith("pub") { text } else { declaration.visibility.Prefix() + text }
 }
 
 fn MemberBlock(members: Vector<String>, separator: &str) -> String {
@@ -143,7 +143,7 @@ fn MemberBlock(members: Vector<String>, separator: &str) -> String {
 
     for i in 0..members.Length() {
         if i == MEMBER_LIMIT {
-            result += "\n    // ... " + (members.Length() - i).ToString() + " more";
+            result += f"\n    // ... {members.Length() - i} more";
             break;
         }
 
@@ -154,7 +154,7 @@ fn MemberBlock(members: Vector<String>, separator: &str) -> String {
 }
 
 fn FieldText(field: &ASTFieldDeclaration, known: &String) -> String {
-    let mut text = (if field.public { "pub " } else { "" }) + field.name;
+    let mut text = field.visibility.Prefix() + field.name;
     if let Some(_type) = field._type { text += ": " + TextOf(_type.span); } else if !known.Empty() { text += ": " + known; }
 
     if let Some(initializer) = field.initializer {
@@ -186,7 +186,7 @@ fn ValueText(declaration: &ASTDeclaration, end: u32) -> String {
     let file = Sources().File(declaration.span.file).Unwrap();
     let mut text = Dedented(file, declaration.span.start, end);
     while text.EndsWith(';') { text = text.SubString(0, text.Length() - 1); }
-    if declaration.exported && !text.StartsWith("pub ") { text = "pub " + text; }
+    if !text.StartsWith("pub") { text = declaration.visibility.Prefix() + text; }
     if text.Length() <= LONGEST_VALUE { return text; }
     let Some(assign) = text.Find('=') else { return text; };
     text.SubString(0, assign) + "= ..."
@@ -195,16 +195,8 @@ fn ValueText(declaration: &ASTDeclaration, end: u32) -> String {
 fn ParameterText(declaration: &ASTDeclaration, index: usize) -> String {
     let name = &declaration.type_spans[index].0;
     let mut bounds = Vector<String>();
-
-    let own = match declaration.kind {
-        ASTDeclarationKind::Function => &(declaration as &ASTFunctionDeclaration).bounds,
-        ASTDeclarationKind::Class => &(declaration as &ASTClassDeclaration).bounds,
-        ASTDeclarationKind::Structure => &(declaration as &ASTStructureDeclaration).bounds,
-        ASTDeclarationKind::Variant => &(declaration as &ASTVariantDeclaration).bounds,
-        ASTDeclarationKind::Extend => &(declaration as &ASTExtendDeclaration).bounds,
-        _ => { return name.Copy(); }
-    };
-
+    let label = if IsConstantParameter(declaration, index) { "const " + name } else { name.Copy() };
+    let Some(own) = BoundsOf(declaration) else { return name.Copy(); };
     if index < own.Length() { for bound in own[index] { bounds.PushBack(bound.ToString()); } }
 
     let conditions = match declaration.kind {
@@ -212,7 +204,7 @@ fn ParameterText(declaration: &ASTDeclaration, index: usize) -> String {
         ASTDeclarationKind::Structure => &(declaration as &ASTStructureDeclaration).conditions,
         ASTDeclarationKind::Variant => &(declaration as &ASTVariantDeclaration).conditions,
         ASTDeclarationKind::Function => &(declaration as &ASTFunctionDeclaration).where_clauses,
-        _ => { return if bounds.Empty() { name.Copy() } else { name + ": " + bounds.Join(" + ") }; }
+        _ => { return if bounds.Empty() { label } else { f"{label}: {bounds.Join(" + ")}" }; }
     };
 
     for condition in conditions {
@@ -220,13 +212,13 @@ fn ParameterText(declaration: &ASTDeclaration, index: usize) -> String {
         for bound in condition.1 { bounds.PushBack(bound.ToString()); }
     }
 
-    if bounds.Empty() { name.Copy() } else { name + ": " + bounds.Join(" + ") }
+    if bounds.Empty() { label } else { f"{label}: {bounds.Join(" + ")}" }
 }
 
 pub fn DeclarationText(definition: &Definition, known: &String) -> String {
     let declaration = definition.declaration;
     if let Some(index) = definition.parameter { return ParameterText(declaration, index); }
-    if let Some(field) = definition.field { return field.name + ": " + TextOf(field._type.span); }
+    if let Some(field) = definition.field { return f"{field.name}: {TextOf(field._type.span)}"; }
 
     match declaration.kind {
         ASTDeclarationKind::Function => FunctionText(declaration as &ASTFunctionDeclaration, definition.owner),
@@ -247,7 +239,7 @@ pub fn OwnerText(owner: &ASTDeclaration) -> String {
     if owner.kind == ASTDeclarationKind::Extend {
         let _extend = owner as &ASTExtendDeclaration;
         let mut text = "extend ".ToString();
-        if !owner.type_spans.Empty() { text += "<" + ParameterNames(owner) + "> "; }
+        if !owner.type_spans.Empty() { text += f"<{ParameterNames(owner)}> "; }
         text += TextOf(_extend._type.span);
 
         for i in 0.._extend.protocols.Length() { text += (if i == 0 { ": " } else { ", " }) + _extend.protocols[i].ToString(); }
@@ -255,7 +247,7 @@ pub fn OwnerText(owner: &ASTDeclaration) -> String {
     }
 
     let name = NameOf(owner);
-    if owner.type_spans.Empty() || owner.kind == ASTDeclarationKind::Function { name } else { name + "<" + ParameterNames(owner) + ">" }
+    if owner.type_spans.Empty() || owner.kind == ASTDeclarationKind::Function { name } else { f"{name}<{ParameterNames(owner)}>" }
 }
 
 fn ParameterNames(declaration: &ASTDeclaration) -> String {

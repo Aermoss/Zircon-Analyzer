@@ -344,7 +344,7 @@ class HintBuilder: Walker {
         Put(&mut hint, "label", Text(parameter.name + ":"));
         Put(&mut hint, "kind", Json::Number(PARAMETER_HINT));
         Put(&mut hint, "paddingRight", Json::Bool(true));
-        if let Some(_type) = parameter._type { Put(&mut hint, "tooltip", Text(parameter.name + ": " + TextOf(_type.span))); }
+        if let Some(_type) = parameter._type { Put(&mut hint, "tooltip", Text(f"{parameter.name}: {TextOf(_type.span)}")); }
         this.hints.PushBack(hint);
     }
 }

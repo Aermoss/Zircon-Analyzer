@@ -133,6 +133,7 @@ pub class Walker {
                 this.Members(&_protocol.associated, &Vector<&ASTConstantDeclaration>(), &_protocol.methods);
             },
             ASTDeclarationKind::Type => {
+                this.Bounds(&(declaration as &ASTTypeDeclaration).bounds);
                 if let Some(_type) = (declaration as &ASTTypeDeclaration)._type { this.Type(_type); }
             },
             ASTDeclarationKind::Extern => {
@@ -249,6 +250,13 @@ pub class Walker {
                 this.Expression((expression as &ASTWhileExpression).body);
                 if let Some(_else) = (expression as &ASTWhileExpression)._else { this.Expression(_else); }
             },
+            ASTExpressionKind::Const => { this.Expression((expression as &ASTConstExpression).body); },
+            ASTExpressionKind::Format => { for part in (expression as &ASTFormatExpression).parts { this.Expression(part); } },
+            ASTExpressionKind::FormatPart => {
+                let part = expression as &ASTFormatPart;
+                this.Expression(part.expression);
+                if let Some(format) = &part.format { for size in format.Values() { this.Expression(size); } }
+            },
             ASTExpressionKind::Loop => { this.Expression((expression as &ASTLoopExpression).body); },
             ASTExpressionKind::For => {
                 this.Pattern((expression as &ASTForExpression).pattern);
@@ -294,6 +302,7 @@ pub class Walker {
     fn Condition(&mut this, condition: &ASTCondition) {
         if let Some(pattern) = condition.pattern { this.Pattern(pattern); }
         this.Expression(condition.expression);
+        if let Some(next) = condition.next { this.Condition(next); }
     }
 
     pub fn Pattern(&mut this, pattern: &ASTPattern) {
@@ -315,6 +324,10 @@ pub class Walker {
             ASTPatternKind::Variant => {
                 this.Path((pattern as &ASTVariantPattern).path);
                 this.Patterns(&(pattern as &ASTVariantPattern).patterns);
+            },
+            ASTPatternKind::Binding => {
+                this.Pattern((pattern as &ASTBindingPattern).identifier);
+                this.Pattern((pattern as &ASTBindingPattern).pattern);
             },
             ASTPatternKind::Path => { this.Path((pattern as &ASTPathPattern).path); },
             ASTPatternKind::Or => { this.Patterns(&(pattern as &ASTOrPattern).patterns); },
@@ -344,6 +357,8 @@ pub class Walker {
                 this.Types(&(_type as &ASTFunctionType).parameters);
                 if let Some(_return) = (_type as &ASTFunctionType)._return { this.Type(_return); }
             },
+            ASTTypeKind::Value => { this.Expression((_type as &ASTValueType).expression); },
+            ASTTypeKind::Constant => { this.Type((_type as &ASTConstantType)._type); },
             ASTTypeKind::Never => {}
         }
 
@@ -362,6 +377,23 @@ pub struct Definition {
     pub owner: Option<&ASTDeclaration>,
     pub field: Option<&ASTVariantField>,
     pub parameter: Option<usize>
+}
+
+pub fn BoundsOf(declaration: &ASTDeclaration) -> Option<&Vector<Vector<&ASTType>>> {
+    match declaration.kind {
+        ASTDeclarationKind::Function => Some(&(declaration as &ASTFunctionDeclaration).bounds),
+        ASTDeclarationKind::Class => Some(&(declaration as &ASTClassDeclaration).bounds),
+        ASTDeclarationKind::Structure => Some(&(declaration as &ASTStructureDeclaration).bounds),
+        ASTDeclarationKind::Variant => Some(&(declaration as &ASTVariantDeclaration).bounds),
+        ASTDeclarationKind::Extend => Some(&(declaration as &ASTExtendDeclaration).bounds),
+        ASTDeclarationKind::Type => Some(&(declaration as &ASTTypeDeclaration).bounds),
+        _ => None
+    }
+}
+
+pub fn IsConstantParameter(declaration: &ASTDeclaration, index: usize) -> bool {
+    let Some(bounds) = BoundsOf(declaration) else { return false; };
+    index < bounds.Length() && bounds[index].Iter().Any(|bound| bound.kind == ASTTypeKind::Constant)
 }
 
 pub class Definitions {
@@ -467,14 +499,6 @@ pub fn NameOf(declaration: &ASTDeclaration) -> String {
         ASTDeclarationKind::Extend => (declaration as &ASTExtendDeclaration)._type.ToString(),
         ASTDeclarationKind::Extern => (declaration as &ASTExternDeclaration).linkage.Copy(),
         _ => String()
-    }
-}
-
-pub fn IsPublic(declaration: &ASTDeclaration) -> bool {
-    match declaration.kind {
-        ASTDeclarationKind::Function => declaration.exported || (declaration as &ASTFunctionDeclaration).public,
-        ASTDeclarationKind::Field => (declaration as &ASTFieldDeclaration).public,
-        _ => declaration.exported
     }
 }
 

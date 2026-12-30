@@ -61,15 +61,20 @@ pub class Catalog {
     pub fn List(&mut this, folder: &Path, name: &String, depth: u32) {
         for file in ModulesIn(folder) {
             let nested = folder.Join(&file.name);
-            let module = name + "::" + ModuleName(&file.name);
+            let module = f"{name}::{ModuleName(&file.name)}";
             if !file.path.Empty() { this.waiting.PushBack(ModuleFile(file.path.Copy(), module.Copy())); }
             if depth < MAX_FOLDER_DEPTH { this.List(&nested, &module, depth + 1); }
         }
     }
 
-    pub fn Add(&mut this, key: String, path: &String, module: &String, unit: &Unit) {
+    pub fn Add(&mut this, key: String, path: &String, module: &String, package: &String, unit: &Unit) {
         let mut items = ExportedItems(unit);
-        for item in items { item.module = module.Copy(); }
+
+        for item in items {
+            item.module = module.Copy();
+            if item.packaged { item.package = package.Copy(); }
+        }
+
         this.files[key.Copy()] = ModuleFile(path.Copy(), module.Copy());
         this.modules[key] = items;
     }
@@ -102,13 +107,13 @@ pub fn ModulesIn(folder: &Path) -> Vector<ModuleFile> {
     result
 }
 
-fn AddExports(declaration: &ASTDeclaration, exported: bool, items: &mut Vector<Unique<Item>>) {
+fn AddExports(declaration: &ASTDeclaration, items: &mut Vector<Unique<Item>>) {
     if declaration.kind == ASTDeclarationKind::Extern {
-        for nested in (declaration as &ASTExternDeclaration).declarations { AddExports(nested, exported || nested.exported, items); }
+        for nested in (declaration as &ASTExternDeclaration).declarations { AddExports(nested, items); }
         return;
     }
 
-    if !exported { return; }
+    if declaration.visibility == ASTVisibility::Private { return; }
 
     let mut item = match declaration.kind {
         ASTDeclarationKind::Function => SyntaxFunctionItem(declaration as &ASTFunctionDeclaration, &(declaration as &ASTFunctionDeclaration).name, false),
@@ -124,10 +129,12 @@ fn AddExports(declaration: &ASTDeclaration, exported: bool, items: &mut Vector<U
     };
 
     item.deprecated = declaration.deprecated.IsSome();
+    item.packaged = declaration.visibility == ASTVisibility::Package;
 
     for other in items {
         if other.label != item.label { continue; }
         other.overloads += 1;
+        other.packaged = other.packaged && item.packaged;
         return;
     }
 
@@ -136,18 +143,24 @@ fn AddExports(declaration: &ASTDeclaration, exported: bool, items: &mut Vector<U
 
 fn GenericItem(declaration: &ASTDeclaration, name: &String, types: &Vector<String>) -> Unique<Item> {
     let mut item = Unique<Item>(name, SyntaxKind(declaration.kind));
-    if !types.Empty() { item.generics = "<" + types.Join(", ") + ">"; }
+    if !types.Empty() { item.generics = f"<{types.Join(", ")}>"; }
     item.documentation = CommentOf(declaration.name_span);
     item
 }
 
 pub fn ExportedItems(unit: &Unit) -> Vector<Unique<Item>> {
     let mut items = Vector<Unique<Item>>();
-    for declaration in unit.declarations { AddExports(declaration, declaration.exported, &mut items); }
+    for declaration in unit.declarations { AddExports(declaration, &mut items); }
 
     for _use in unit.uses {
-        if !_use.exported { continue; }
-        for item in _use.items { if !item.glob && !item.broken && !items.Iter().Any(|other| other.label == item.alias) { items.PushBack(Unique<Item>(&item.alias, KIND_CLASS)); } }
+        if _use.visibility == ASTVisibility::Private { continue; }
+
+        for item in _use.items {
+            if item.glob || item.broken || items.Iter().Any(|other| other.label == item.alias) { continue; }
+            let mut entry = Unique<Item>(&item.alias, KIND_CLASS);
+            entry.packaged = _use.visibility == ASTVisibility::Package;
+            items.PushBack(entry);
+        }
     }
 
     items

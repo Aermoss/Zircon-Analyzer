@@ -24,7 +24,7 @@ use server::Protocol::{Answer, Field, Object, Put, Text, TextField, UriOf};
 use server::Search::{HoldsWord, IsName, IsNamePart, IsShorthand, Search, SearchMode};
 use server::Syntax::{MembersOf, NameOf};
 use server::View::{RangeOf, TextOf, View};
-use src::AST::{ASTDeclaration, ASTDeclarationKind, ASTExternDeclaration, ASTFunctionDeclaration};
+use src::AST::{ASTDeclaration, ASTDeclarationKind, ASTExternDeclaration, ASTFunctionDeclaration, ASTVisibility};
 use src::Index::{KeyOf, NoSpan, Reference, SemanticKind, SpanKey};
 use src::Logger::LogSeverity;
 use src::Source::{SourceSpan, Sources};
@@ -50,7 +50,7 @@ fn IsText(span: SourceSpan, text: &String) -> bool {
 
 fn DescribePlace(span: SourceSpan) -> String {
     let file = Sources().File(span.file).Unwrap();
-    Path(&file.path).FileName() + ":" + (file.Line(span.start) + 1).ToString()
+    f"{Path(&file.path).FileName()}:{file.Line(span.start) + 1}"
 }
 
 fn Unresolved(view: &View, offset: u32) -> String {
@@ -60,8 +60,8 @@ fn Unresolved(view: &View, offset: u32) -> String {
     while end < text.Length() && IsNamePart(text[end]) { end += 1; }
     let name = text.SubString(start, end - start);
     if !IsName(&name) { return "There is no name to rename here.".ToString(); }
-    if IsReserved(&name) { return "'" + name + "' is a word of the language and cannot be renamed."; }
-    "The compiler does not know what '" + name + "' means here, so it cannot be renamed."
+    if IsReserved(&name) { return f"'{name}' is a word of the language and cannot be renamed."; }
+    f"The compiler does not know what '{name}' means here, so it cannot be renamed."
 }
 
 class Subject {
@@ -78,12 +78,12 @@ class Subject {
         let shorthand = IsShorthand(&found);
         (this.span, this.name) = (found[0].span, TextOf(found[0].span));
         if !IsName(&this.name) { return Some("Operators cannot be renamed.".ToString()); }
-        if IsReserved(&this.name) { return Some("'" + this.name + "' is a word of the language and cannot be renamed."); }
+        if IsReserved(&this.name) { return Some(f"'{this.name}' is a word of the language and cannot be renamed."); }
 
         for reference in found {
             match reference.kind {
-                SemanticKind::Module => { return Some("'" + this.name + "' is a module, rename its file instead."); },
-                SemanticKind::Builtin | SemanticKind::Primitive => { return Some("'" + this.name + "' is built into the language and cannot be renamed."); },
+                SemanticKind::Module => { return Some(f"'{this.name}' is a module, rename its file instead."); },
+                SemanticKind::Builtin | SemanticKind::Primitive => { return Some(f"'{this.name}' is built into the language and cannot be renamed."); },
                 _ => {}
             }
 
@@ -92,7 +92,7 @@ class Subject {
             this.alias |= !IsText(reference.target, &this.name);
         }
 
-        if this.references.Empty() { return Some("The definition of '" + this.name + "' is not known, so it cannot be renamed."); }
+        if this.references.Empty() { return Some(f"The definition of '{this.name}' is not known, so it cannot be renamed."); }
         None
     }
 
@@ -100,7 +100,7 @@ class Subject {
         let Some(unit) = view.Syntax() else { return false; };
 
         for declaration in unit.uses {
-            for item in declaration.items { if item.alias == this.name && item.alias_span.end != 0 { return !declaration.exported; } }
+            for item in declaration.items { if item.alias == this.name && item.alias_span.end != 0 { return declaration.visibility == ASTVisibility::Private; } }
         }
 
         false
@@ -255,14 +255,14 @@ class Renaming {
 
             if !this.search.project.Owns(&key) {
                 let place = if this.search.project.IsLibrary(&key) { "in the library" } else { "outside the project" };
-                return Some(if own { "'" + name + "' is defined " + place + " and cannot be renamed." } else { "'" + name + "' is tied to a definition " + place + ", in " + DescribePlace(*target) + ", so it cannot be renamed." });
+                return Some(if own { f"'{name}' is defined {place} and cannot be renamed." } else { f"'{name}' is tied to a definition {place}, in {DescribePlace(*target)}, so it cannot be renamed." });
             }
 
             let Some((declaration, foreign)) = this.DeclarationOf(*target) else { continue; };
-            if foreign { return Some("'" + name + "' is an external symbol and cannot be renamed."); }
+            if foreign { return Some(f"'{name}' is an external symbol and cannot be renamed."); }
             if declaration.kind != ASTDeclarationKind::Function { continue; }
             if name == "Main" { return Some("'Main' is where the program starts and cannot be renamed.".ToString()); }
-            if (declaration as &ASTFunctionDeclaration).no_mangle { return Some("'" + name + "' is exported by its name, so it cannot be renamed."); }
+            if (declaration as &ASTFunctionDeclaration).no_mangle { return Some(f"'{name}' is exported by its name, so it cannot be renamed."); }
         }
 
         if name == "Copy" { return Some("'Copy' has a special meaning for the compiler and cannot be renamed.".ToString()); }
@@ -303,7 +303,7 @@ class Renaming {
                 if !unit.files.Contains(&site.span.file) { continue; }
 
                 for declaration in unit.uses {
-                    for item in declaration.items { if KeyOf(item.span) == KeyOf(site.span) && item.alias_span.end == 0 { return Some((unit, declaration.exported)); } }
+                    for item in declaration.items { if KeyOf(item.span) == KeyOf(site.span) && item.alias_span.end == 0 { return Some((unit, declaration.visibility != ASTVisibility::Private)); } }
                 }
             }
         }
@@ -338,11 +338,11 @@ class Renaming {
         let old = &this.subject.name;
         let Some(outside) = site.outside else { return Ok(Some(Edit(site, this.name.Copy(), 0, 0))); };
         let inside = site.inside.Unwrap();
-        if inside == SemanticKind::Field && outside != SemanticKind::Field { return Ok(Some(Edit(site, this.name + ": " + old, 0, this.name.Length() + 2))); }
-        if inside != SemanticKind::Field && outside == SemanticKind::Field { return Ok(Some(Edit(site, old + ": " + this.name, old.Length() + 2, 0))); }
+        if inside == SemanticKind::Field && outside != SemanticKind::Field { return Ok(Some(Edit(site, f"{this.name}: {old}", 0, this.name.Length() + 2))); }
+        if inside != SemanticKind::Field && outside == SemanticKind::Field { return Ok(Some(Edit(site, f"{old}: {this.name}", old.Length() + 2, 0))); }
 
         if let Some((unit, exported)) = this.ImportAt(site) { return Ok(this.EditOfImport(site, unit, exported)); }
-        Err("'" + old + "' in " + DescribePlace(site.span) + " also stands for another definition of the same name, so it cannot be renamed.")
+        Err(f"'{old}' in {DescribePlace(site.span)} also stands for another definition of the same name, so it cannot be renamed.")
     }
 
     pub fn Plan(&mut this) -> Option<String> {
@@ -379,7 +379,7 @@ class Renaming {
 
             for root in this.search.roots {
                 let Some(coverage) = root.files.Get(key) else { continue; };
-                if coverage.HasErrors() { return Some("'" + this.ShownPath(&Sources().File(file.id).Unwrap().path) + "' has errors, fix them before renaming '" + this.subject.name + "'."); }
+                if coverage.HasErrors() { return Some(f"'{this.ShownPath(&Sources().File(file.id).Unwrap().path)}' has errors, fix them before renaming '{this.subject.name}'."); }
             }
         }
 
@@ -411,7 +411,7 @@ class Renaming {
                         if mention.1 < first || mention.1 > last { continue; }
                     }
 
-                    return Some("The compiler does not know what '" + word + "' means in " + Path(&coverage.path).FileName() + ":" + mention.2.ToString() + ", so it cannot be renamed safely.");
+                    return Some(f"The compiler does not know what '{word}' means in {Path(&coverage.path).FileName()}:{mention.2}, so it cannot be renamed safely.");
                 }
             }
         }
@@ -434,7 +434,7 @@ class Renaming {
 
     fn IsConstant(&this, key: &String) -> bool {
         let Some(unit) = this.search.project.UnitOf(key) else { return false; };
-        if unit.uses.Iter().Any(|declaration| declaration.exported && declaration.items.Iter().Any(|item| item.alias == this.name)) { return true; }
+        if unit.uses.Iter().Any(|declaration| declaration.visibility != ASTVisibility::Private && declaration.items.Iter().Any(|item| item.alias == this.name)) { return true; }
 
         for declaration in unit.declarations {
             match declaration.kind {
@@ -514,7 +514,7 @@ class Renaming {
 
             for first in own {
                 for second in others {
-                    if this.Clashes(&index.files[&first.span.file], first, second) { return Some("'" + this.name + "' already exists in " + DescribePlace(second.span) + "."); }
+                    if this.Clashes(&index.files[&first.span.file], first, second) { return Some(f"'{this.name}' already exists in {DescribePlace(second.span)}."); }
                 }
             }
         }
@@ -568,11 +568,11 @@ class Renaming {
             for (_, coverage) in after.files {
                 for diagnostic in coverage.diagnostics {
                     if diagnostic.severity != LogSeverity::Error { continue; }
-                    return Some("The name '" + this.name + "' does not fit in " + Path(&coverage.path).FileName() + ":" + (diagnostic.range.line + 1).ToString() + ": " + diagnostic.message);
+                    return Some(f"The name '{this.name}' does not fit in {Path(&coverage.path).FileName()}:{diagnostic.range.line + 1}: {diagnostic.message}");
                 }
             }
 
-            return Some("The name '" + this.name + "' does not fit, the code would not compile with it.");
+            return Some(f"The name '{this.name}' does not fit, the code would not compile with it.");
         }
 
         let mut skipped = Set<SpanKey>();
@@ -598,7 +598,7 @@ class Renaming {
                 let inside = this.search.Holds(reference.target);
                 let pair = (this.Moved(reference.span, inside), this.Moved(reference.target, inside));
                 if skipped.Contains(&pair.0) { continue; }
-                if !found.Contains(&pair) { return Some("The name '" + this.name + "' would change what '" + TextOf(reference.span) + "' means in " + DescribePlace(reference.span) + "."); }
+                if !found.Contains(&pair) { return Some(f"The name '{this.name}' would change what '{TextOf(reference.span)}' means in {DescribePlace(reference.span)}."); }
                 expected.Insert(pair);
             }
         }
@@ -609,11 +609,11 @@ class Renaming {
             for reference in references {
                 if reference.target.end == 0 || reference.kind == SemanticKind::Module { continue; }
                 let pair = (this.search.PlaceOf(reference.span), this.search.PlaceOf(reference.target));
-                if found.Contains(&pair) && !expected.Contains(&pair) { return Some("The name '" + this.name + "' would change what '" + TextOf(reference.span) + "' means in " + DescribePlace(reference.span) + "."); }
+                if found.Contains(&pair) && !expected.Contains(&pair) { return Some(f"The name '{this.name}' would change what '{TextOf(reference.span)}' means in {DescribePlace(reference.span)}."); }
             }
         }
 
-        Some("The name '" + this.name + "' would change the meaning of the code in '" + this.ShownPath(&before.path) + "'.")
+        Some(f"The name '{this.name}' would change the meaning of the code in '{this.ShownPath(&before.path)}'.")
     }
 
     pub fn Gather(&mut this, interrupt: &u32) -> bool {
@@ -640,8 +640,8 @@ pub fn Rename(view: &View, parameters: &Json, interrupt: &u32) -> Answer {
     let mut subject = Subject();
     if let Some(reason) = subject.Read(view, parameters) { return Answer::Failure(reason); }
     let name = if let Some(name) = TextField(parameters, "newName") { name.Copy() } else { String() };
-    if !IsName(&name) { return Answer::Failure("'" + name + "' is not a valid name."); }
-    if IsReserved(&name) { return Answer::Failure("'" + name + "' is a word of the language, choose another name."); }
+    if !IsName(&name) { return Answer::Failure(f"'{name}' is not a valid name."); }
+    if IsReserved(&name) { return Answer::Failure(f"'{name}' is a word of the language, choose another name."); }
     let mut renaming = Renaming(view, &subject, name.Copy());
     if let Some(reason) = renaming.Objection() { return Answer::Failure(reason); }
     if name == subject.name { return Answer::Value(renaming.ToJson()); }

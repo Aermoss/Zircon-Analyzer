@@ -9,6 +9,16 @@
         "body": ["fn ${1:Name}(${2}) -> ${3:i32} {", "\t$0", "}"],
         "description": "Function"
     },
+    "Constant function": {
+        "prefix": "constfn",
+        "body": ["const fn ${1:Name}(${2}) -> ${3:i32} {", "\t$0", "}"],
+        "description": "Function that can run while compiling"
+    },
+    "Constant block": {
+        "prefix": "constblock",
+        "body": ["const { ${0:value} }"],
+        "description": "Value computed while compiling"
+    },
     "Method": {
         "prefix": "method",
         "body": ["pub fn ${1:Name}(&${2:mut }this${3}) -> ${4:i32} {", "\t$0", "}"],
@@ -23,6 +33,26 @@
         "prefix": "struct",
         "body": ["struct ${1:Name} {", "\tpub ${2:value}: ${3:i32}", "}"],
         "description": "Structure"
+    },
+    "Struct with protocols": {
+        "prefix": "structauto",
+        "body": ["struct ${1:Name}: ${2:Equatable, Hashable, Debug} {", "\tpub ${3:value}: ${4:i32}", "}"],
+        "description": "Structure whose protocols are written by the compiler"
+    },
+    "Struct with a constant parameter": {
+        "prefix": "structconst",
+        "body": ["struct ${1:Buffer}<${2:T}, const ${3:N}: usize> {", "\tpub ${4:items}: [${2:T}; ${3:N}]", "}"],
+        "description": "Structure with a constant parameter"
+    },
+    "Read-only field": {
+        "prefix": "pubget",
+        "body": ["pub(get) ${1:name}: ${2:i32}"],
+        "description": "Field that only its own module can change"
+    },
+    "Package function": {
+        "prefix": "pubpackage",
+        "body": ["pub(package) fn ${1:Name}(${2}) -> ${3:i32} {", "\t$0", "}"],
+        "description": "Function visible in its own package"
     },
     "Enum": {
         "prefix": "enum",
@@ -56,8 +86,18 @@
     },
     "If let": {
         "prefix": "iflet",
-        "body": ["if let ${1:Option<${2:T}>::Some(${3:value})} = ${4:expression} {", "\t$0", "}"],
+        "body": ["if let ${1:Some(${2:value})} = ${3:expression} {", "\t$0", "}"],
         "description": "Pattern-matching if"
+    },
+    "If let with a condition": {
+        "prefix": "ifletand",
+        "body": ["if let ${1:Some(${2:value})} = ${3:expression} && ${4:condition} {", "\t$0", "}"],
+        "description": "Pattern-matching if with another condition"
+    },
+    "Match arm with a name": {
+        "prefix": "bind",
+        "body": ["${1:value} @ ${2:1..=5} => ${0:value},"],
+        "description": "Match arm that names the matched value"
     },
     "For range": {
         "prefix": "for",
@@ -78,6 +118,11 @@
         "prefix": "let",
         "body": ["let ${1:name} = ${0:value};"],
         "description": "Variable"
+    },
+    "Format string": {
+        "prefix": "format",
+        "body": ["f\"${1:text} {${2:value}}\"$0"],
+        "description": "String with values inside"
     },
     "Include": {
         "prefix": "include",

@@ -36,8 +36,8 @@ class HoverText {
 
     pub fn Markdown(&this) -> String {
         let mut parts = Vector<String>();
-        if !this.path.Empty() { parts.PushBack("```zircon\n" + this.path + "\n```"); }
-        if !this.code.Empty() { parts.PushBack("```zircon\n" + this.code + "\n```"); }
+        if !this.path.Empty() { parts.PushBack(f"```zircon\n{this.path}\n```"); }
+        if !this.code.Empty() { parts.PushBack(f"```zircon\n{this.code}\n```"); }
         if !this.note.Empty() { parts.PushBack(this.note.Copy()); }
         if !this.documentation.Empty() { parts.PushBack("---\n\n" + this.documentation); }
         parts.Join("\n\n")
@@ -140,7 +140,8 @@ class HoverText {
         if let Some(value) = this.view.index.ValueAt(declaration.name_span) {
             let written = match declaration.kind {
                 ASTDeclarationKind::Constant => TextOf((declaration as &ASTConstantDeclaration).initializer.span),
-                _ => if let Some(initializer) = (declaration as &ASTEnumerationMember).value { TextOf(initializer.span) } else { String() }
+                ASTDeclarationKind::EnumerationMember => if let Some(initializer) = (declaration as &ASTEnumerationMember).value { TextOf(initializer.span) } else { String() },
+                _ => String()
             };
 
             if &written != value { this.code += " // " + value; }

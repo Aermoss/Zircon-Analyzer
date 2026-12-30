@@ -54,7 +54,7 @@ class ImportLine {
 
     pub fn Key(&this) -> String {
         if this.names.Length() != 1 || this.braces { return this.module.Copy(); }
-        if this.module.Empty() { this.names[0].text.Copy() } else { this.module + "::" + this.names[0].text }
+        if this.module.Empty() { this.names[0].text.Copy() } else { f"{this.module}::{this.names[0].text}" }
     }
 
     pub fn Root(&this) -> String {
@@ -90,8 +90,8 @@ pub class ImportPlan {
                 TokenType::LeftBrace => { depth += 1; },
                 TokenType::RightBrace => { if depth > 0 { depth -= 1; } },
                 TokenType::Use if depth == 0 && token.span.file == file && this.ConditionAt(token.span.start).IsNone() => {
-                    let public = i > 0 && tokens[i - 1]._type == TokenType::Public;
-                    let line = ImportLine(if public { tokens[i - 1].span.start } else { token.span.start }, public);
+                    let length: usize = if i > 0 && tokens[i - 1]._type == TokenType::Public { 1 } else if i > 3 && tokens[i - 1]._type == TokenType::RightParen && tokens[i - 4]._type == TokenType::Public { 4 } else { 0 };
+                    let line = ImportLine(tokens[i - length].span.start, length != 0);
                     i = this.Read(tokens, i + 1, line);
                     continue;
                 },
@@ -191,8 +191,8 @@ pub class ImportPlan {
             return ImportEdit(last, last, ", " + name);
         }
 
-        let key = module + "::" + name;
-        let text = "use " + key + ";";
+        let key = f"{module}::{name}";
+        let text = f"use {key};";
         let root = module.Split("::")[0].Copy();
         let mut last: Option<u32> = None;
 

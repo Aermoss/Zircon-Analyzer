@@ -1,0 +1,15 @@
+use lib::Account::Account;
+
+fn Describe(account: &Account) -> String {
+    f"{account.number:04} has {account.balance:>8} {{units}}"
+}
+
+fn Column(account: &Account, width: usize) -> String {
+    f"{account.number:>{width}} {account.number:#?}"
+}
+
+pub fn Report() -> String {
+    let mut account = Account::New(3);
+    account.Deposit(5);
+    Describe(&account) + Column(&account, 6) + f"{if account.balance > 3 { "rich" } else { "poor" }}"
+}

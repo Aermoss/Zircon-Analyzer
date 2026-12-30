@@ -67,6 +67,8 @@ pub class Item {
     pub deprecated = false,
     pub documentation = String(),
     pub module = String(),
+    pub package = String(),
+    pub packaged = false,
     pub static_member = true,
     pub mutating = false,
     pub function: Option<&HIRFunctionDeclaration> = None;
@@ -82,8 +84,8 @@ pub class Item {
     pub fn Detail(&this) -> String {
         match this.call {
             CallKind::None => this.generics.Copy(),
-            CallKind::Arguments => this.generics + "(" + this.parameters.Join(", ") + ")",
-            CallKind::Fields => this.generics + " { " + this.parameters.Join(", ") + " }"
+            CallKind::Arguments => f"{this.generics}({this.parameters.Join(", ")})",
+            CallKind::Fields => f"{this.generics} {{ {this.parameters.Join(", ")} }}"
         }
     }
 
@@ -154,7 +156,7 @@ pub fn CommentOf(span: SourceSpan) -> String {
 }
 
 fn SyntaxGenerics(types: &Vector<String>) -> String {
-    if types.Empty() { String() } else { "<" + types.Join(", ") + ">" }
+    if types.Empty() { String() } else { f"<{types.Join(", ")}>" }
 }
 
 fn Shown(_type: &HIRType) -> String {

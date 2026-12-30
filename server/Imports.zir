@@ -76,7 +76,7 @@ pub fn NamesOfUse(declaration: &ASTUseDeclaration) -> Vector<UseName> {
 
 fn LineOf(module: &String, names: &Vector<String>) -> String {
     if names.Length() > 1 { return "use " + module + "::{" + names.Join(", ") + "};"; }
-    if names[0].Empty() || names[0].StartsWith(" as ") { return "use " + module + names[0] + ";"; }
+    if names[0].Empty() || names[0].StartsWith(" as ") { return f"use {module}{names[0]};"; }
     "use " + (if module.Empty() { String() } else { module + "::" }) + names[0] + ";"
 }
 
@@ -139,7 +139,7 @@ pub class Imports {
         let conditional = ConditionalRanges(file);
 
         for declaration in unit.declarations {
-            if declaration.kind != ASTDeclarationKind::Use || declaration.extent.file != file || declaration.exported { continue; }
+            if declaration.kind != ASTDeclarationKind::Use || declaration.extent.file != file || declaration.visibility != ASTVisibility::Private { continue; }
             if (declaration as &ASTUseDeclaration).items.Iter().Any(|item| item.broken) || (declaration as &ASTUseDeclaration).items.Empty() { continue; }
             let start = declaration.extent.start;
             if conditional.Iter().Any(|range| range.0 <= start && start < range.1) || !this.IsPlain(declaration.extent) { continue; }

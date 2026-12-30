@@ -219,7 +219,7 @@ class Server {
             "workspace/symbol" | "textDocument/hover" | "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/implementation" | "textDocument/documentHighlight" | "textDocument/references" |
             "textDocument/prepareRename" | "textDocument/rename" | "textDocument/completion" | "textDocument/signatureHelp" | "textDocument/inlayHint" | "textDocument/semanticTokens/full" |
             "textDocument/documentSymbol" | "textDocument/foldingRange" | "textDocument/selectionRange" | "textDocument/codeAction" => { this.requests.PushBack(Unique<Request>(id, method, Field(message, "params").UnwrapOr(&Json::Null))); },
-            _ => { Refuse(id, METHOD_NOT_FOUND, "Unknown method '" + method + "'."); }
+            _ => { Refuse(id, METHOD_NOT_FOUND, f"Unknown method '{method}'."); }
         }
     }
 

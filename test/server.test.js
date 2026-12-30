@@ -140,6 +140,108 @@ test("constructors have the color of their class only where they are called", as
     assert.equal(await tokenAt(shapes, "Square(&mut this"), "method");
 });
 
+test("const parameters, const blocks and bindings are understood", async () => {
+    const file = path.join(folder, "Values.zir");
+    const text = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+    const place = (searched, offset = 0) => ({ textDocument: { uri: uriOf(file) }, position: positionOf(text, searched, offset) });
+    assert.deepEqual(await client.open(file, text), []);
+
+    for (const [use, name, count] of [["SIZE }", "SIZE: usize", 3], ["number <", "number)", 3], ["small +", "small @", 2], ["Twice(4)", "Twice(value", 3], ["Twice(2)", "Twice(value", 3]]) {
+        const [definition] = [await client.request("textDocument/definition", place(use))].flat();
+        assert.deepEqual((definition.range || definition.targetSelectionRange).start, positionOf(text, name), use);
+        const references = await client.request("textDocument/references", { ...place(use), context: { includeDeclaration: true } });
+        assert.equal(references.length, count, use);
+    }
+
+    const hover = await client.request("textDocument/hover", place("Capacity().", 1));
+    assert.match(JSON.stringify(hover.contents), /SIZE = 4/);
+    const parameter = await client.request("textDocument/hover", place("SIZE }"));
+    assert.match(JSON.stringify(parameter.contents), /const SIZE: usize/);
+    assert.equal(await tokenAt(file, "SIZE }"), "variable");
+    assert.equal(await tokenAt(file, "T, const"), "typeParameter");
+    assert.ok(labelsOf(await client.request("textDocument/completion", place("SIZE }", 2))).includes("SIZE"));
+});
+
+test("an unfinished const function is not computed", async () => {
+    const file = path.join(folder, "Values.zir");
+    const text = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+
+    for (const body of ["value *", "value * 2; let", "match value { 1 ="]) {
+        const reported = await client.change(file, text.replace("value * 2", body));
+        assert.ok(reported.length > 0, body);
+    }
+
+    for (const argument of [", ", "4."]) {
+        const changed = text.replace("Twice(4)", `Twice(${argument})`);
+        await client.change(file, changed);
+        const position = positionOf(changed, `Twice(${argument})`, argument === ", " ? 6 : 8);
+        const help = await client.request("textDocument/signatureHelp", { textDocument: { uri: uriOf(file) }, position });
+        assert.match(help.signatures[0].label, /^Twice\(/);
+    }
+
+    assert.deepEqual(await client.change(file, text), []);
+});
+
+test("format strings and visibility are understood", async () => {
+    const file = path.join(folder, "Format.zir");
+    const text = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+    const place = (searched, offset = 0) => ({ textDocument: { uri: uriOf(file) }, position: positionOf(text, searched, offset) });
+    assert.deepEqual(await client.open(file, text), []);
+
+    const members = labelsOf(await client.request("textDocument/completion", place("account.balance:", 8)));
+    assert.ok(members.includes("balance") && members.includes("number") && members.includes("Deposit"));
+    assert.ok(!members.includes("secret") && !members.includes("Hidden"));
+
+    const hover = await client.request("textDocument/hover", place("balance:", 1));
+    assert.match(JSON.stringify(hover.contents), /pub\(get\) balance: i32/);
+    const references = await client.request("textDocument/references", { ...place("account.number"), context: { includeDeclaration: true } });
+    assert.equal(references.length, 3);
+    const edit = await client.request("textDocument/rename", { ...place("balance >", 1), newName: "money" });
+    assert.equal(edit.changes[uriOf(file)].length, 2);
+
+    const width = await client.request("textDocument/references", { ...place("{width}", 2), context: { includeDeclaration: true } });
+    assert.equal(width.length, 2);
+
+    const reported = await client.change(file, text.replace("account.Deposit(5);", "account.balance = 5;"));
+    assert.ok(reported.some(diagnostic => diagnostic.message.includes("'balance' is 'pub(get)'")));
+    const changed = text.replace("{account.number:04}", "{account.}");
+    await client.change(file, changed);
+    const unfinished = { textDocument: { uri: uriOf(file) }, position: positionOf(changed, "{account.}", 9) };
+    assert.ok(labelsOf(await client.request("textDocument/completion", unfinished)).includes("number"));
+    assert.deepEqual(await client.change(file, text), []);
+});
+
+test("visibility decides what is offered and fixed", async () => {
+    const file = path.join(folder, "Format.zir");
+    const text = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+
+    const ask = async (method, addition, extra = {}) => {
+        const [before, after] = addition.split("|");
+        const changed = text + before + after;
+        const diagnostics = await client.change(file, changed);
+        const position = positionOf(changed, before, before.length);
+        const context = { diagnostics };
+        return client.request("textDocument/" + method, { textDocument: { uri: uriOf(file) }, position, range: { start: position, end: position }, context, ...extra });
+    };
+
+    const fields = labelsOf(await ask("completion", "\nfn Open(account: &Account) { let Account { |, .. } = account; }\n"));
+    assert.ok(fields.includes("balance") && fields.includes("number") && !fields.includes("secret"));
+    assert.ok(labelsOf(await ask("completion", "\nstruct Pair { x: i32, | }\n")).includes("pub(get)"));
+    assert.ok(!labelsOf(await ask("completion", "\nextend i32 { | }\n")).includes("pub(get)"));
+
+    await client.change(file, "pub st");
+    const first = { textDocument: { uri: uriOf(file) }, position: { line: 0, character: 6 } };
+    assert.ok(labelsOf(await client.request("textDocument/completion", first)).includes("struct"));
+
+    const help = await ask("signatureHelp", "\nfn Add(left: i32, right: i32) -> i32 { left + right }\nfn Sum() { let text = f\"{Add(1, |\"; }\n");
+    assert.equal(help.activeParameter ?? help.signatures[0].activeParameter, 1);
+
+    const actions = await ask("codeAction", "\nprotocol Named { fn Name(&this) -> i32; }\nstruct Pai|r: Named { x: i32; pub(package) fn Name(&this) -> i32 { 1 } }\n");
+    assert.ok(actions.some(action => action.title === "Declare 'Name' with 'pub'"));
+    assert.ok(!actions.some(action => action.title === "Implement the missing members"));
+    assert.deepEqual(await client.change(file, text), []);
+});
+
 test("files changed on disk are read again", async () => {
     const help = path.join(folder, "lib", "Help.zir");
     const original = fs.readFileSync(help, "utf8");

@@ -216,7 +216,7 @@ fn Units(text: &str) -> f64 {
 }
 
 fn SignatureJson(item: &Item) -> Json {
-    let mut label = item.label + item.generics + "(";
+    let mut label = f"{item.label}{item.generics}(";
     let mut parameters = Vector<Json>();
 
     for i in 0..item.parameters.Length() {
@@ -247,7 +247,7 @@ pub fn SignatureHelp(project: &mut Project, path: &String, parameters: &Json, in
 
     while index < tokens.Length() {
         if tokens[index].span.file == focused.file && tokens[index]._type != TokenType::EndOfFile {
-            if tokens[index].span.end > offset { break; }
+            if tokens[index].span.end > offset || (tokens[index].span.start == offset && tokens[index].span.end == offset) { break; }
             limit = index + 1;
         }
 

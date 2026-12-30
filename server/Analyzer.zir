@@ -504,6 +504,10 @@ pub class Project {
         result
     }
 
+    pub fn PackageOf(&mut this, file: &String) -> String {
+        Loader(&mut this.store, this.include_paths.Copy(), this.defines.Copy()).PackageOf(&AbsolutePath(file).UnwrapOr(Path(file)))
+    }
+
     pub fn OpenModule(&mut this, path: &Vector<String>, count: usize) -> Option<&Unit> {
         if count == 0 { return None; }
         let file = Loader(&mut this.store, this.include_paths.Copy(), this.defines.Copy()).FileOf(path, count);
@@ -546,7 +550,7 @@ pub class Project {
         let Some(file) = this.catalog.waiting.PopBack() else { return this.ListCatalog(); };
         let key = FileKey(&file.path);
         let held = this.store.Get(&key).IsSome();
-        if let Some(unit) = this.Open(&file.path) { this.catalog.Add(key.Copy(), &file.path, &file.name, unit); }
+        if let Some(unit) = this.Open(&file.path) { this.catalog.Add(key.Copy(), &file.path, &file.name, &this.PackageOf(&file.path), unit); }
         if !held { this.store.Drop(&key); }
         Logger::Clear();
         true
@@ -723,7 +727,7 @@ class Findings {
             return;
         }
 
-        let message = if log.span.IsSome() { log.place + ": " + log.message } else { log.message.Copy() };
+        let message = if log.span.IsSome() { f"{log.place}: {log.message}" } else { log.message.Copy() };
         this.files[&this.root].diagnostics.PushBack(Diagnostic(Range { line: 0, start: 0, end: 1 }, log.severity, &message, notes));
     }
 }

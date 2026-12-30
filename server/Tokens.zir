@@ -18,7 +18,7 @@ use std::json::Json;
 use std::map::Map;
 use std::set::Set;
 use server::Protocol::Object;
-use server::Syntax::{Definition, IsLibraryName, IsNameByte, Walker};
+use server::Syntax::{Definition, IsConstantParameter, IsLibraryName, IsNameByte, Walker};
 use server::View::View;
 use src::AST::*;
 use src::Index::{IsSameSpan, Reference, SemanticKind};
@@ -113,7 +113,7 @@ class TokenBuilder {
     fn Classify(&this, reference: &Reference, definition: &Option<Definition>) -> Token {
         match reference.kind {
             SemanticKind::Module => Token { _type: TOKEN_NAMESPACE, modifiers: 0 },
-            SemanticKind::TypeParameter => Token { _type: TOKEN_TYPE_PARAMETER, modifiers: 0 },
+            SemanticKind::TypeParameter => if IsConstant(definition) { ConstantToken(&None) } else { Token { _type: TOKEN_TYPE_PARAMETER, modifiers: 0 } },
             SemanticKind::Primitive => Token { _type: TOKEN_BUILTIN_TYPE, modifiers: 0 },
             SemanticKind::Protocol => Token { _type: TOKEN_PROTOCOL, modifiers: 0 },
             SemanticKind::Builtin => Token { _type: TOKEN_FUNCTION, modifiers: 0 },
@@ -144,6 +144,11 @@ fn TypeToken(definition: &Option<Definition>) -> Token {
     };
 
     Token { _type: if definition.parameter.IsSome() { TOKEN_TYPE_PARAMETER } else { _type }, modifiers: 0 }
+}
+
+fn IsConstant(definition: &Option<Definition>) -> bool {
+    let Some(definition) = definition else { return false; };
+    if let Some(index) = definition.parameter { IsConstantParameter(definition.declaration, index) } else { false }
 }
 
 fn ConstantToken(definition: &Option<Definition>) -> Token {
