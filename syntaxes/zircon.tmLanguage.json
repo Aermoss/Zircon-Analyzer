@@ -354,17 +354,20 @@
             "patterns": [
                 { "include": "#labels" },
                 { "name": "comment.block.zircon", "begin": "/\\*", "end": "\\*/|$" },
-                { "name": "string.quoted.other.raw.zircon", "begin": "\\bb?r(#*)\"", "end": "\"\\1|$" },
-                { "name": "string.quoted.double.zircon", "begin": "(?:\\bb)?\"", "end": "\"|$", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] },
-                { "name": "string.quoted.single.zircon", "begin": "(?:\\bb)?'", "end": "'|$", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] }
+                { "name": "string.quoted.other.raw.zircon", "begin": "\\b(b?r)(#*)\"", "beginCaptures": { "1": { "name": "storage.type.string.zircon" } }, "end": "\"\\2|$" },
+                { "name": "string.quoted.double.zircon", "begin": "(\\bb)?\"", "beginCaptures": { "1": { "name": "storage.type.string.zircon" } }, "end": "\"|$", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] },
+                { "name": "string.quoted.single.zircon", "begin": "(\\bb)?'", "beginCaptures": { "1": { "name": "storage.type.string.zircon" } }, "end": "'|$", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] }
             ]
         },
         "strings": {
             "patterns": [
-                { "name": "string.quoted.other.raw.zircon", "begin": "\\bb?r(#*)\"", "end": "\"\\1" },
+                { "name": "string.quoted.other.raw.zircon", "begin": "\\b(b?r)(#*)\"", "beginCaptures": { "1": { "name": "storage.type.string.zircon" } }, "end": "\"\\2" },
                 {
                     "name": "string.template.zircon",
-                    "begin": "\\bf\"",
+                    "begin": "\\b(f)\"",
+                    "beginCaptures": {
+                        "1": { "name": "storage.type.string.zircon" }
+                    },
                     "end": "\"|$",
                     "patterns": [
                         { "name": "constant.character.escape.zircon", "match": "\\\\(u\\{[0-9A-Fa-f]*\\}|.)|\\{\\{|\\}\\}" },
@@ -389,8 +392,8 @@
                         }
                     ]
                 },
-                { "name": "string.quoted.double.zircon", "begin": "(?:\\bb)?\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] },
-                { "name": "string.quoted.single.zircon", "begin": "(?:\\bb)?'", "end": "'", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] }
+                { "name": "string.quoted.double.zircon", "begin": "(\\bb)?\"", "beginCaptures": { "1": { "name": "storage.type.string.zircon" } }, "end": "\"", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] },
+                { "name": "string.quoted.single.zircon", "begin": "(\\bb)?'", "beginCaptures": { "1": { "name": "storage.type.string.zircon" } }, "end": "'", "patterns": [{ "name": "constant.character.escape.zircon", "match": "\\\\." }] }
             ]
         }
     }

@@ -114,6 +114,7 @@ exports.run = async () => {
         assert.match(words.get("Deposit"), /entity\.name\.function\.member/);
         assert.match(words.get("number"), /variable\.other\.property/);
         assert.match(words.get(" has "), /string\.template/);
+        assert.match(words.get("f"), /storage\.type\.string/);
         const values = await colors("Values.zir");
         assert.match(values.get("SIZE"), /variable\.other\.constant/);
         assert.match(values.get("Some"), /variable\.other\.enummember/);
